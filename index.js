@@ -203,6 +203,33 @@ async function startBotInstance(botNumber, sessionId) {
                 recordEdit(protocolMsg.key.id, protocolMsg.editedMessage);
                 continue;
             }
+                       
+            // 1B. Auto-recover deleted messages immediately in the same chat
+            const isDeletePacket =
+                protocolMsg &&
+                (protocolMsg.type === 0 || protocolMsg.type === 'REVOKE') &&
+                protocolMsg.key?.id;
+
+            if (isDeletePacket) {
+                const deletedId = protocolMsg.key.id;
+                const saved = messageStore.get(deletedId);
+
+                if (saved) {
+                    const finalDeletedText = saved.versions[saved.versions.length - 1];
+                    const wasEdited = saved.edited || saved.versions.length > 1;
+                    const editNote = wasEdited ? `\n_(Originally: ${saved.versions[0]})_` : '';
+
+                    try {
+                        await sock.sendMessage(remoteJid, {
+                            text: `🗑️ *Deleted Message:*\n${finalDeletedText}${editNote}`
+                        });
+                        console.log(`[Bot #${botNumber}] 🗑️ Auto-recovered deleted message in ${remoteJid}`);
+                    } catch (err) {
+                        console.error(`[Bot #${botNumber}] Failed to send deleted message:`, err.message);
+                    }
+                }
+                continue;
+            }
 
 
 
