@@ -13,13 +13,10 @@ import pino from 'pino';
 const BASE_SESSION_DIR = './sessions';
 const REACTION_EMOJI = '👽';
 
-// Anti-ban & cleanup settings
-const MIN_DELAY_MS = 1200;                  // Minimum wait before reacting (2.5 seconds)
-const MAX_DELAY_MS = 2800;                  // Maximum wait before reacting (6 seconds)
-const CHAT_COOLDOWN_MS = 30000;             // Only react once every 30 seconds per chat
-const CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // Clean database/memory every 30 minutes
-
-const allCooldownMaps = [];
+// Fast, safe human-like delay + 30-minute disk cleanup
+const MIN_DELAY_MS = 1200;                  // Minimum wait before reacting (1.2 seconds)
+const MAX_DELAY_MS = 2800;                  // Maximum wait before reacting (2.8 seconds)
+const CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // Clean temp session files every 30 minutes
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const getRandomDelay = () => Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1)) + MIN_DELAY_MS;
@@ -49,20 +46,11 @@ function restoreSession(botNumber, sessionId) {
     return sessionDir;
 }
 
+// Automatically delete temporary Signal key files older than 30 minutes (NEVER delete creds.json)
 function startDatabaseCleanup() {
     setInterval(() => {
         const now = Date.now();
-        let clearedRamEntries = 0;
         let deletedDiskFiles = 0;
-
-        for (const map of allCooldownMaps) {
-            for (const [jid, timestamp] of map.entries()) {
-                if (now - timestamp > CLEANUP_INTERVAL_MS) {
-                    map.delete(jid);
-                    clearedRamEntries++;
-                }
-            }
-        }
 
         if (fs.existsSync(BASE_SESSION_DIR)) {
             const botFolders = fs.readdirSync(BASE_SESSION_DIR);
@@ -84,7 +72,7 @@ function startDatabaseCleanup() {
             }
         }
 
-        console.log(`🧹 [30-Min Cleanup] Freed ${clearedRamEntries} RAM entries & ${deletedDiskFiles} temp session files.`);
+        console.log(`🧹 [30-Min Cleanup] Freed ${deletedDiskFiles} temp session files.`);
     }, CLEANUP_INTERVAL_MS);
 }
 
@@ -92,12 +80,8 @@ async function startBotInstance(botNumber, sessionId) {
     const sessionDir = restoreSession(botNumber, sessionId);
     if (!sessionDir) return;
 
-    const lastReactionTime = new Map();
-    allCooldownMaps.push(lastReactionTime);
-
-    // Tracks the exact timestamp when this bot came online (blocks offline backlog)
     let onlineSince = Date.now();
-    // Serial queue so multiple simultaneous DMs are reacted to one by one, never in a burst
+    // Serial queue spaces out consecutive messages from the same chat so they never fire simultaneously
     let reactionQueue = Promise.resolve();
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
@@ -110,7 +94,6 @@ async function startBotInstance(botNumber, sessionId) {
         printQRInTerminal: false,
         browser: Browsers.windows('Chrome'),
         markOnlineOnConnect: false,
-        // Avoid downloading full offline message history on startup
         syncFullHistory: false
     });
 
@@ -129,14 +112,12 @@ async function startBotInstance(botNumber, sessionId) {
                 console.log(`[Bot #${botNumber}] ❌ Logged out. Update SESSION_ID_${botNumber} in .env and delete ${sessionDir}.`);
             }
         } else if (connection === 'open') {
-            // Reset timestamp to right now so everything received while offline is ignored
             onlineSince = Date.now();
-            console.log(`[Bot #${botNumber}] ✅ Online! Ignoring offline backlog & reacting to new DMs with ${REACTION_EMOJI}`);
+            console.log(`[Bot #${botNumber}] ✅ Online! Reacting to every new DM with ${REACTION_EMOJI}`);
         }
     });
 
     sock.ev.on('messages.upsert', ({ messages, type }) => {
-        // 'append' is offline history sync; only process live 'notify' events
         if (type !== 'notify') return;
 
         for (const msg of messages) {
@@ -144,10 +125,8 @@ async function startBotInstance(botNumber, sessionId) {
             if (msg.key.fromMe) continue;
             if (msg.message.reactionMessage || msg.message.protocolMessage) continue;
 
-            // Convert WhatsApp's Unix timestamp (seconds) to milliseconds
-            const msgTimestamp = Number(msg.messageTimestamp) * 1000;
-
             // Skip any message sent before the bot came online
+            const msgTimestamp = Number(msg.messageTimestamp) * 1000;
             if (!msgTimestamp || msgTimestamp < onlineSince) {
                 continue;
             }
@@ -156,15 +135,7 @@ async function startBotInstance(botNumber, sessionId) {
             const isDM = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
             if (!isDM) continue;
 
-            // Enforce per-chat cooldown
-            const now = Date.now();
-            const lastTime = lastReactionTime.get(remoteJid) || 0;
-            if (now - lastTime < CHAT_COOLDOWN_MS) {
-                continue;
-            }
-            lastReactionTime.set(remoteJid, now);
-
-            // Queue reactions sequentially so multiple incoming DMs never fire at once
+            // Queue every message sequentially with a 1.2s–2.8s gap
             reactionQueue = reactionQueue.then(async () => {
                 const delay = getRandomDelay();
                 await sleep(delay);
@@ -218,4 +189,5 @@ http.createServer((req, res) => {
 });
 
 startAllBots();
+
 
