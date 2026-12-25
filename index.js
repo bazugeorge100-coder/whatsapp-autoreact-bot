@@ -13,7 +13,7 @@ import pino from 'pino';
 const BASE_SESSION_DIR = './sessions';
 const REACTION_EMOJI = '👽';
 const PREFIX = '🔥';
-
+ 
 // Timing & 30-minute cleanup settings
 const MIN_DELAY_MS = 1200;                  // 1.2s min reaction delay
 const MAX_DELAY_MS = 2800;                  // 2.8s max reaction delay
