@@ -12,14 +12,40 @@ import pino from 'pino';
 
 const BASE_SESSION_DIR = './sessions';
 const REACTION_EMOJI = '👽';
+const PREFIX = '🔥';
 
-// Fast, safe human-like delay + 30-minute disk cleanup
-const MIN_DELAY_MS = 1200;                  // Minimum wait before reacting (1.2 seconds)
-const MAX_DELAY_MS = 2800;                  // Maximum wait before reacting (2.8 seconds)
-const CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // Clean temp session files every 30 minutes
+// Timing & 30-minute cleanup settings
+const MIN_DELAY_MS = 1200;                  // 1.2s min reaction delay
+const MAX_DELAY_MS = 2800;                  // 2.8s max reaction delay
+const CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // Free RAM & temp files every 30 minutes
+
+const allMessageStores = [];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const getRandomDelay = () => Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1)) + MIN_DELAY_MS;
+
+function extractText(message) {
+    if (!message) return null;
+    const content = message.ephemeralMessage?.message || message.viewOnceMessage?.message || message;
+    return (
+        content.conversation ||
+        content.extendedTextMessage?.text ||
+        content.imageMessage?.caption ||
+        content.videoMessage?.caption ||
+        null
+    );
+}
+
+// Extract the message ID of the message you replied/quoted to
+function getQuotedMessageId(message) {
+    if (!message) return null;
+    const content = message.ephemeralMessage?.message || message.viewOnceMessage?.message || message;
+    return (
+        content.extendedTextMessage?.contextInfo?.stanzaId ||
+        content.contextInfo?.stanzaId ||
+        null
+    );
+}
 
 function restoreSession(botNumber, sessionId) {
     const sessionDir = path.join(BASE_SESSION_DIR, `bot_${botNumber}`);
@@ -46,11 +72,21 @@ function restoreSession(botNumber, sessionId) {
     return sessionDir;
 }
 
-// Automatically delete temporary Signal key files older than 30 minutes (NEVER delete creds.json)
+// Automatically free RAM message cache and temporary session files every 30 minutes
 function startDatabaseCleanup() {
     setInterval(() => {
         const now = Date.now();
+        let clearedMessages = 0;
         let deletedDiskFiles = 0;
+
+        for (const store of allMessageStores) {
+            for (const [msgId, data] of store.entries()) {
+                if (now - data.timestamp > CLEANUP_INTERVAL_MS) {
+                    store.delete(msgId);
+                    clearedMessages++;
+                }
+            }
+        }
 
         if (fs.existsSync(BASE_SESSION_DIR)) {
             const botFolders = fs.readdirSync(BASE_SESSION_DIR);
@@ -72,7 +108,7 @@ function startDatabaseCleanup() {
             }
         }
 
-        console.log(`🧹 [30-Min Cleanup] Freed ${deletedDiskFiles} temp session files.`);
+        console.log(`🧹 [30-Min Cleanup] Freed ${clearedMessages} cached messages & ${deletedDiskFiles} temp files.`);
     }, CLEANUP_INTERVAL_MS);
 }
 
@@ -81,8 +117,11 @@ async function startBotInstance(botNumber, sessionId) {
     if (!sessionDir) return;
 
     let onlineSince = Date.now();
-    // Serial queue spaces out consecutive messages from the same chat so they never fire simultaneously
     let reactionQueue = Promise.resolve();
+
+    // Stores original + edited versions of messages (auto-cleared every 30 mins)
+    const messageStore = new Map();
+    allMessageStores.push(messageStore);
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
     const { version } = await fetchLatestBaileysVersion();
@@ -113,29 +152,104 @@ async function startBotInstance(botNumber, sessionId) {
             }
         } else if (connection === 'open') {
             onlineSince = Date.now();
-            console.log(`[Bot #${botNumber}] ✅ Online! Reacting to every new DM with ${REACTION_EMOJI}`);
+            console.log(`[Bot #${botNumber}] ✅ Online! Auto-React (${REACTION_EMOJI}) & ${PREFIX}antiedit ready.`);
         }
     });
 
-    sock.ev.on('messages.upsert', ({ messages, type }) => {
+
+     // Silently record edits in memory so you can reveal them on demand
+    function recordEdit(msgId, editedProtoMsg) {
+        const saved = messageStore.get(msgId);
+        if (!saved) return;
+
+        const newText = extractText(editedProtoMsg);
+        if (!newText) return;
+
+        const latestVersion = saved.versions[saved.versions.length - 1];
+        if (latestVersion !== newText) {
+            saved.versions.push(newText);
+            saved.edited = true;
+            console.log(`[Bot #${botNumber}] 🕵️ Logged edit for message ${msgId}`);
+        }
+    }
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
 
         for (const msg of messages) {
             if (!msg.message) continue;
-            if (msg.key.fromMe) continue;
-            if (msg.message.reactionMessage || msg.message.protocolMessage) continue;
-
-            // Skip any message sent before the bot came online
-            const msgTimestamp = Number(msg.messageTimestamp) * 1000;
-            if (!msgTimestamp || msgTimestamp < onlineSince) {
-                continue;
-            }
 
             const remoteJid = msg.key.remoteJid;
             const isDM = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
+
+            // 1. Intercept incoming edit packets silently
+            const protocolMsg = msg.message.protocolMessage;
+            if (protocolMsg && protocolMsg.type === 14 && protocolMsg.key?.id) {
+                recordEdit(protocolMsg.key.id, protocolMsg.editedMessage);
+                continue;
+            }
+
+            // 2. Owner-only 🔥antiedit command (triggered when YOU reply to an edited message)
+            const text = extractText(msg.message);
+            if (msg.key.fromMe && text && text.trim().toLowerCase() === `${PREFIX}antiedit`) {
+                const quotedId = getQuotedMessageId(msg.message);
+
+                if (!quotedId) {
+                    await sock.sendMessage(remoteJid, {
+                        text: `🔥 Reply directly to an edited message with *${PREFIX}antiedit* to see the original text.`
+                    }, { quoted: msg });
+                    continue;
+                }
+
+                const saved = messageStore.get(quotedId);
+                if (!saved) {
+                    await sock.sendMessage(remoteJid, {
+                        text: `🔥 Original message not found (it may have been sent before the bot came online or cleared after 30 mins).`
+                    }, { quoted: msg });
+                    continue;
+                }
+
+                if (!saved.edited || saved.versions.length < 2) {
+                    await sock.sendMessage(remoteJid, {
+                        text: `🔥 That message was never edited.\n*Original:* ${saved.versions[0]}`
+                    }, { quoted: msg });
+                    continue;
+                }
+
+                // Show exact original message (plus any middle edits if edited multiple times)
+                const originalText = saved.versions[0];
+                const replyLines = [`🕵️ *Original Message:*\n${originalText}`];
+
+                if (saved.versions.length > 2) {
+                    const middleEdits = saved.versions.slice(1, -1).map((v, i) => `• Edit ${i + 1}: ${v}`);
+                    replyLines.push(`\n*Previous Edits:*\n${middleEdits.join('\n')}`);
+                }
+
+                await sock.sendMessage(remoteJid, {
+                    text: replyLines.join('\n')
+                }, { quoted: msg });
+                continue;
+            }
+
+            // Ignore your own normal messages and reactions
+            if (msg.key.fromMe) continue;
+            if (msg.message.reactionMessage || protocolMsg) continue;
             if (!isDM) continue;
 
-            // Queue every message sequentially with a 1.2s–2.8s gap
+            // 3. Save incoming DM text in memory for 🔥antiedit
+            if (text && msg.key.id) {
+                messageStore.set(msg.key.id, {
+                    versions: [text],
+                    edited: false,
+                    timestamp: Date.now()
+                });
+            }
+
+            // 4. Skip offline backlog before reacting
+            const msgTimestamp = Number(msg.messageTimestamp) * 1000;
+            if (!msgTimestamp || msgTimestamp < onlineSince) continue;
+
+            // 5. Auto-react to every incoming DM with 👽
             reactionQueue = reactionQueue.then(async () => {
                 const delay = getRandomDelay();
                 await sleep(delay);
@@ -152,6 +266,16 @@ async function startBotInstance(botNumber, sessionId) {
                     console.error(`[Bot #${botNumber}] Failed to send reaction:`, error.message);
                 }
             });
+        }
+    });
+
+    // Backup listener for edit updates delivered via messages.update
+    sock.ev.on('messages.update', (updates) => {
+        if (!Array.isArray(updates)) return;
+        for (const { key, update } of updates) {
+            if (update?.message && key?.id) {
+                recordEdit(key.id, update.message);
+            }
         }
     });
 }
@@ -183,11 +307,11 @@ async function startAllBots() {
 const PORT = process.env.PORT || 3000;
 http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('Multi-Bot Auto-Reactor is running!');
+    res.end('Multi-Bot Auto-Reactor & Anti-Edit is running!');
 }).listen(PORT, () => {
     console.log(`🌐 Health check server listening on port ${PORT}`);
 });
 
 startAllBots();
-
+   
 
