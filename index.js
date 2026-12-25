@@ -26,7 +26,14 @@ const getRandomDelay = () => Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELA
 
 function extractText(message) {
     if (!message) return null;
-    const content = message.ephemeralMessage?.message || message.viewOnceMessage?.message || message;
+    // Unwrap ephemeral, viewOnce, AND editedMessage wrappers
+    const unwrapped =
+        message.editedMessage?.message ||
+        message.ephemeralMessage?.message ||
+        message.viewOnceMessage?.message ||
+        message;
+    const content = unwrapped.protocolMessage?.editedMessage || unwrapped;
+
     return (
         content.conversation ||
         content.extendedTextMessage?.text ||
@@ -35,6 +42,7 @@ function extractText(message) {
         null
     );
 }
+
 
 // Extract the message ID of the message you replied/quoted to
 function getQuotedMessageId(message) {
@@ -156,21 +164,22 @@ async function startBotInstance(botNumber, sessionId) {
         }
     });
 
+//part 2   
 
+    
      // Silently record edits in memory so you can reveal them on demand
-    function recordEdit(msgId, editedProtoMsg) {
+        function recordEdit(msgId, editedProtoMsg) {
         const saved = messageStore.get(msgId);
         if (!saved) return;
 
+        saved.edited = true; // Mark as edited immediately when WhatsApp sends an edit packet
         const newText = extractText(editedProtoMsg);
-        if (!newText) return;
-
-        const latestVersion = saved.versions[saved.versions.length - 1];
-        if (latestVersion !== newText) {
+        if (newText && saved.versions[saved.versions.length - 1] !== newText) {
             saved.versions.push(newText);
-            saved.edited = true;
-            console.log(`[Bot #${botNumber}] 🕵️ Logged edit for message ${msgId}`);
         }
+        console.log(`[Bot #${botNumber}] 🕵️ Logged edit for message ${msgId}`);
+    }
+
     }
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
