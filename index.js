@@ -180,7 +180,7 @@ async function startBotInstance(botNumber, sessionId) {
         console.log(`[Bot #${botNumber}] 🕵️ Logged edit for message ${msgId}`);
     }
 
-    }
+    
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
