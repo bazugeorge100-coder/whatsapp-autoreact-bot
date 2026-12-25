@@ -232,10 +232,17 @@ async function startBotInstance(botNumber, sessionId) {
             } else {
                 console.log(`[Bot #${botNumber}] ❌ Logged out. Update SESSION_ID_${botNumber} in .env and delete ${sessionDir}.`);
             }
-        } else if (connection === 'open') {
+            
+                } else if (connection === 'open') {
             onlineSince = Date.now();
             console.log(`[Bot #${botNumber}] ✅ Online! Auto-React (${REACTION_EMOJI}) & ${PREFIX}antiedit ready.`);
+
+            // Keep WhatsApp WebSocket alive so it doesn't silently stall
+            setInterval(() => {
+                sock.sendPresenceUpdate('unavailable').catch(() => {});
+            }, 15 * 60 * 1000);
         }
+
     });
 
 //part 2   
