@@ -191,12 +191,15 @@ async function startBotInstance(botNumber, sessionId) {
             const remoteJid = msg.key.remoteJid;
             const isDM = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
 
-            // 1. Intercept incoming edit packets silently
-            const protocolMsg = msg.message.protocolMessage;
+                      // 1. Intercept incoming edit packets silently (handles both protocolMessage & editedMessage)
+            const editedWrapper = msg.message.editedMessage?.message?.protocolMessage;
+            const protocolMsg = msg.message.protocolMessage || editedWrapper;
+
             if (protocolMsg && protocolMsg.type === 14 && protocolMsg.key?.id) {
                 recordEdit(protocolMsg.key.id, protocolMsg.editedMessage);
                 continue;
             }
+
 
             // 2. Owner-only 🔥antiedit command (triggered when YOU reply to an edited message)
             const text = extractText(msg.message);
@@ -279,6 +282,7 @@ async function startBotInstance(botNumber, sessionId) {
     });
 
     // Backup listener for edit updates delivered via messages.update
+        // Backup listener for edit updates delivered via messages.update
     sock.ev.on('messages.update', (updates) => {
         if (!Array.isArray(updates)) return;
         for (const { key, update } of updates) {
@@ -287,6 +291,7 @@ async function startBotInstance(botNumber, sessionId) {
             }
         }
     });
+
 }
 
 async function startAllBots() {
