@@ -6,11 +6,15 @@ import makeWASocket, {
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
-    Browsers
+    Browsers,
+    downloadContentFromMessage
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 
 const BASE_SESSION_DIR = './sessions';
+const TEMP_MEDIA_DIR = './temp_media';
+const MAX_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
+
 const REACTION_EMOJI = '👽';
 const PREFIX = '🔥';
  
@@ -55,6 +59,60 @@ function getQuotedMessageId(message) {
     );
 }
 
+// Download incoming DM media under 20MB to disk so RAM stays light
+async function cacheIncomingMedia(message, msgId) {
+    if (!message || !msgId) return null;
+    const content = message.ephemeralMessage?.message || message.viewOnceMessage?.message || message;
+
+    const mediaMap = {
+        imageMessage: { type: 'image', ext: 'jpg' },
+        videoMessage: { type: 'video', ext: 'mp4' },
+        audioMessage: { type: 'audio', ext: 'ogg' },
+        stickerMessage: { type: 'sticker', ext: 'webp' },
+        documentMessage: { type: 'document', ext: 'bin' }
+    };
+
+    for (const [key, info] of Object.entries(mediaMap)) {
+        const mediaObj = content[key];
+        if (!mediaObj) continue;
+
+        const fileLength = Number(mediaObj.fileLength || 0);
+        if (fileLength > MAX_MEDIA_BYTES) return null; // Skip files larger than 20MB
+
+        try {
+            if (!fs.existsSync(TEMP_MEDIA_DIR)) {
+                fs.mkdirSync(TEMP_MEDIA_DIR, { recursive: true });
+            }
+
+            const stream = await downloadContentFromMessage(mediaObj, info.type);
+            const chunks = [];
+            let totalBytes = 0;
+
+            for await (const chunk of stream) {
+                totalBytes += chunk.length;
+                if (totalBytes > MAX_MEDIA_BYTES) return null; // Enforce 20MB cap during stream
+                chunks.push(chunk);
+            }
+
+            const fileName = mediaObj.fileName || `${msgId}.${info.ext}`;
+            const filePath = path.join(TEMP_MEDIA_DIR, `${msgId}_${fileName}`);
+            fs.writeFileSync(filePath, Buffer.concat(chunks));
+
+            return {
+                mediaType: info.type,
+                filePath,
+                mimetype: mediaObj.mimetype || undefined,
+                fileName: mediaObj.fileName || undefined,
+                ptt: Boolean(mediaObj.ptt)
+            };
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
+//end
 function restoreSession(botNumber, sessionId) {
     const sessionDir = path.join(BASE_SESSION_DIR, `bot_${botNumber}`);
 
@@ -116,6 +174,22 @@ function startDatabaseCleanup() {
             }
         }
 
+
+                // 3. Delete cached media files older than 30 minutes
+        if (fs.existsSync(TEMP_MEDIA_DIR)) {
+            const mediaFiles = fs.readdirSync(TEMP_MEDIA_DIR);
+            for (const file of mediaFiles) {
+                const filePath = path.join(TEMP_MEDIA_DIR, file);
+                const stats = fs.statSync(filePath);
+                if (now - stats.mtimeMs > CLEANUP_INTERVAL_MS) {
+                    fs.unlinkSync(filePath);
+                    deletedDiskFiles++;
+                }
+            }
+        }
+
+
+        
         console.log(`🧹 [30-Min Cleanup] Freed ${clearedMessages} cached messages & ${deletedDiskFiles} temp files.`);
     }, CLEANUP_INTERVAL_MS);
 }
@@ -204,7 +278,7 @@ async function startBotInstance(botNumber, sessionId) {
                 continue;
             }
                        
-            // 1B. Auto-recover deleted messages immediately in the same chat
+                        // 1B. Auto-recover deleted text & media immediately in the same chat
             const isDeletePacket =
                 protocolMsg &&
                 (protocolMsg.type === 0 || protocolMsg.type === 'REVOKE') &&
@@ -217,19 +291,41 @@ async function startBotInstance(botNumber, sessionId) {
                 if (saved) {
                     const finalDeletedText = saved.versions[saved.versions.length - 1];
                     const wasEdited = saved.edited || saved.versions.length > 1;
-                    const editNote = wasEdited ? `\n_(Originally: ${saved.versions[0]})_` : '';
+                    const editNote = wasEdited && saved.versions[0] ? `\n_(Originally: ${saved.versions[0]})_` : '';
 
                     try {
-                        await sock.sendMessage(remoteJid, {
-                            text: `🗑️ *Deleted Message:*\n${finalDeletedText}${editNote}`
-                        });
-                        console.log(`[Bot #${botNumber}] 🗑️ Auto-recovered deleted message in ${remoteJid}`);
+                        if (saved.media && fs.existsSync(saved.media.filePath)) {
+                            const buffer = fs.readFileSync(saved.media.filePath);
+                            const captionText = finalDeletedText
+                                ? `🗑️ *Deleted Media:*\n${finalDeletedText}${editNote}`
+                                : `🗑️ *Deleted Media*`;
+
+                            const payload = { [saved.media.mediaType]: buffer };
+                            if (saved.media.mediaType === 'image' || saved.media.mediaType === 'video') {
+                                payload.caption = captionText;
+                            } else if (saved.media.mediaType === 'audio') {
+                                payload.mimetype = saved.media.mimetype || 'audio/ogg; codecs=opus';
+                                payload.ptt = saved.media.ptt;
+                            } else if (saved.media.mediaType === 'document') {
+                                payload.mimetype = saved.media.mimetype || 'application/octet-stream';
+                                payload.fileName = saved.media.fileName || 'deleted_file';
+                                payload.caption = captionText;
+                            }
+
+                            await sock.sendMessage(remoteJid, payload);
+                        } else if (finalDeletedText) {
+                            await sock.sendMessage(remoteJid, {
+                                text: `🗑️ *Deleted Message:*\n${finalDeletedText}${editNote}`
+                            });
+                        }
+                        console.log(`[Bot #${botNumber}] 🗑️ Auto-recovered deleted item in ${remoteJid}`);
                     } catch (err) {
-                        console.error(`[Bot #${botNumber}] Failed to send deleted message:`, err.message);
+                        console.error(`[Bot #${botNumber}] Failed to recover deleted item:`, err.message);
                     }
                 }
                 continue;
             }
+
 
 
 
@@ -292,14 +388,19 @@ async function startBotInstance(botNumber, sessionId) {
             if (msg.message.reactionMessage || protocolMsg) continue;
             if (!isDM) continue;
 
-            // 3. Save incoming DM text in memory for 🔥antiedit
-            if (text && msg.key.id) {
-                messageStore.set(msg.key.id, {
-                    versions: [text],
-                    edited: false,
-                    timestamp: Date.now()
-                });
+                       // 3. Save incoming DM text & media (<20MB) for 🔥antiedit & auto-antidelete
+            if (msg.key.id) {
+                const cachedMedia = await cacheIncomingMedia(msg.message, msg.key.id);
+                if (text || cachedMedia) {
+                    messageStore.set(msg.key.id, {
+                        versions: [text || ''],
+                        edited: false,
+                        media: cachedMedia,
+                        timestamp: Date.now()
+                    });
+                }
             }
+
 
             // 4. Skip offline backlog before reacting
             const msgTimestamp = Number(msg.messageTimestamp) * 1000;
