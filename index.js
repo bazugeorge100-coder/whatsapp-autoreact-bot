@@ -14,8 +14,8 @@ const BASE_SESSION_DIR = './sessions';
 const REACTION_EMOJI = '👽';
 
 // Anti-ban & cleanup settings
-const MIN_DELAY_MS = 2500;                  // Minimum wait before reacting (2.5 seconds)
-const MAX_DELAY_MS = 6000;                  // Maximum wait before reacting (6 seconds)
+const MIN_DELAY_MS = 1200;                  // Minimum wait before reacting (2.5 seconds)
+const MAX_DELAY_MS = 2800;                  // Maximum wait before reacting (6 seconds)
 const CHAT_COOLDOWN_MS = 30000;             // Only react once every 30 seconds per chat
 const CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // Clean database/memory every 30 minutes
 
