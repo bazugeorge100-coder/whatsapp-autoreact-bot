@@ -471,6 +471,25 @@ http.createServer((req, res) => {
     console.log(`🌐 Health check server listening on port ${PORT}`);
 });
 
+
+
+// Prevent unhandled socket errors from silently freezing the process
+process.on('uncaughtException', (err) => {
+    console.error('⚠️ Uncaught Exception:', err.message);
+});
+process.on('unhandledRejection', (err) => {
+    console.error('⚠️ Unhandled Rejection:', err?.message || err);
+});
+
+// Self-ping every 10 minutes if RENDER_EXTERNAL_URL or APP_URL is set
+const PUBLIC_URL = process.env.RENDER_EXTERNAL_URL || process.env.APP_URL;
+if (PUBLIC_URL) {
+    setInterval(() => {
+        fetch(PUBLIC_URL).catch(() => {});
+    }, 10 * 60 * 1000);
+}
+
+
 startAllBots();
    
 
