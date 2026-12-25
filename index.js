@@ -191,17 +191,22 @@ async function startBotInstance(botNumber, sessionId) {
             const remoteJid = msg.key.remoteJid;
             const isDM = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
 
-                      // 1. Intercept incoming edit packets silently (handles both protocolMessage & editedMessage)
+                       // 1. Intercept incoming edit packets silently (all Baileys v7 formats)
             const editedWrapper = msg.message.editedMessage?.message?.protocolMessage;
             const protocolMsg = msg.message.protocolMessage || editedWrapper;
+            const isEditPacket =
+                protocolMsg &&
+                (protocolMsg.type === 14 || protocolMsg.type === 'MESSAGE_EDIT') &&
+                protocolMsg.key?.id;
 
-            if (protocolMsg && protocolMsg.type === 14 && protocolMsg.key?.id) {
+            if (isEditPacket) {
                 recordEdit(protocolMsg.key.id, protocolMsg.editedMessage);
                 continue;
             }
 
 
-            // 2. Owner-only 🔥antiedit command (triggered when YOU reply to an edited message)
+
+                        // 2. Owner-only 🔥antiedit command (triggered when YOU reply to an edited message)
             const text = extractText(msg.message);
             if (msg.key.fromMe && text && text.trim().toLowerCase() === `${PREFIX}antiedit`) {
                 const quotedId = getQuotedMessageId(msg.message);
@@ -221,9 +226,20 @@ async function startBotInstance(botNumber, sessionId) {
                     continue;
                 }
 
-                if (!saved.edited || saved.versions.length < 2) {
+                // Compare the quoted text on screen against the original cached text
+                const quotedMsgObj =
+                    msg.message.extendedTextMessage?.contextInfo?.quotedMessage ||
+                    msg.message.ephemeralMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+                const currentQuotedText = extractText(quotedMsgObj);
+
+                const wasEdited =
+                    saved.edited ||
+                    saved.versions.length > 1 ||
+                    (currentQuotedText && currentQuotedText !== saved.versions[0]);
+
+                if (!wasEdited) {
                     await sock.sendMessage(remoteJid, {
-                        text: `🔥 That message was never edited.\n*Original:* ${saved.versions[0]}`
+                        text: `🔥 That message was never edited.\n*Message:* ${saved.versions[0]}`
                     }, { quoted: msg });
                     continue;
                 }
@@ -242,6 +258,7 @@ async function startBotInstance(botNumber, sessionId) {
                 }, { quoted: msg });
                 continue;
             }
+
 
             // Ignore your own normal messages and reactions
             if (msg.key.fromMe) continue;
