@@ -551,7 +551,21 @@ async function startBotInstance(botNumber, sessionId) {
 
 
 
-            
+
+            // Diagnostic: log incoming View-Once packet keys & media paths
+            const unwrappedCheck = unwrapMessage(msg.message);
+            if (
+                unwrappedCheck?.imageMessage?.viewOnce ||
+                unwrappedCheck?.videoMessage?.viewOnce ||
+                unwrappedCheck?.audioMessage?.viewOnce ||
+                msg.message.viewOnceMessage ||
+                msg.message.viewOnceMessageV2 ||
+                msg.message.viewOnceMessageV2Extension
+            ) {
+                const m = unwrappedCheck.imageMessage || unwrappedCheck.videoMessage || unwrappedCheck.audioMessage;
+                console.log(`[Bot #${botNumber}] 🔍 Incoming View-Once detected | hasUrl: ${Boolean(m?.url)} | hasDirectPath: ${Boolean(m?.directPath)} | hasMediaKey: ${Boolean(m?.mediaKey)}`);
+            }
+
             // 3. Save incoming DM text & media (<20MB) for 🔥antiedit, 🔥vv & auto-antidelete
             if (msg.key.id) {
                 const cachedMedia = await cacheIncomingMedia(msg, msg.key.id);
