@@ -285,7 +285,8 @@ async function startBotInstance(botNumber, sessionId) {
                 continue;
             }
                        
-                        // 1B. Auto-recover deleted text & media immediately in the same chat
+                    
+            // 1B. Auto-recover deleted text & media with "Deleted by:" name + number
             const isDeletePacket =
                 protocolMsg &&
                 (protocolMsg.type === 0 || protocolMsg.type === 'REVOKE') &&
@@ -296,16 +297,28 @@ async function startBotInstance(botNumber, sessionId) {
                 const saved = messageStore.get(deletedId);
 
                 if (saved) {
+                    const rawSender =
+                        protocolMsg.key?.participant ||
+                        msg.key?.participant ||
+                        remoteJid ||
+                        '';
+                    const numberPart = rawSender.split('@')[0] ? `+${rawSender.split('@')[0]}` : '';
+                    const displayName = msg.pushName?.trim() || saved.senderName;
+                    const senderLabel = displayName && numberPart
+                        ? `${displayName} (${numberPart})`
+                        : displayName || numberPart || 'Unknown';
+
                     const finalDeletedText = saved.versions[saved.versions.length - 1];
                     const wasEdited = saved.edited || saved.versions.length > 1;
                     const editNote = wasEdited && saved.versions[0] ? `\n_(Originally: ${saved.versions[0]})_` : '';
+                    const deletedByLine = `\n_Deleted by: ${senderLabel}_`;
 
                     try {
                         if (saved.media && fs.existsSync(saved.media.filePath)) {
                             const buffer = fs.readFileSync(saved.media.filePath);
                             const captionText = finalDeletedText
-                                ? `🗑️ *Deleted Media:*\n${finalDeletedText}${editNote}`
-                                : `🗑️ *Deleted Media*`;
+                                ? `🗑️ *Deleted Media:*\n${finalDeletedText}${editNote}${deletedByLine}`
+                                : `🗑️ *Deleted Media*${deletedByLine}`;
 
                             const payload = { [saved.media.mediaType]: buffer };
                             if (saved.media.mediaType === 'image' || saved.media.mediaType === 'video') {
@@ -320,12 +333,20 @@ async function startBotInstance(botNumber, sessionId) {
                             }
 
                             await sock.sendMessage(remoteJid, payload);
+
+                            // Audio & stickers don't support captions, so send a quick follow-up tag
+                            if (saved.media.mediaType === 'audio' || saved.media.mediaType === 'sticker') {
+                                const mediaLabel = saved.media.mediaType === 'audio' ? 'voice note / audio' : 'sticker';
+                                await sock.sendMessage(remoteJid, {
+                                    text: `🗑️ _Deleted ${mediaLabel} — Deleted by: ${senderLabel}_`
+                                });
+                            }
                         } else if (finalDeletedText) {
                             await sock.sendMessage(remoteJid, {
-                                text: `🗑️ *Deleted Message:*\n${finalDeletedText}${editNote}`
+                                text: `🗑️ *Deleted Message:*\n${finalDeletedText}${editNote}${deletedByLine}`
                             });
                         }
-                        console.log(`[Bot #${botNumber}] 🗑️ Auto-recovered deleted item in ${remoteJid}`);
+                        console.log(`[Bot #${botNumber}] 🗑️ Auto-recovered deleted item in ${remoteJid} (by ${senderLabel})`);
                     } catch (err) {
                         console.error(`[Bot #${botNumber}] Failed to recover deleted item:`, err.message);
                     }
@@ -395,7 +416,7 @@ async function startBotInstance(botNumber, sessionId) {
             if (msg.message.reactionMessage || protocolMsg) continue;
             if (!isDM) continue;
 
-                       // 3. Save incoming DM text & media (<20MB) for 🔥antiedit & auto-antidelete
+                         // 3. Save incoming DM text & media (<20MB) for 🔥antiedit & auto-antidelete
             if (msg.key.id) {
                 const cachedMedia = await cacheIncomingMedia(msg.message, msg.key.id);
                 if (text || cachedMedia) {
@@ -403,10 +424,12 @@ async function startBotInstance(botNumber, sessionId) {
                         versions: [text || ''],
                         edited: false,
                         media: cachedMedia,
+                        senderName: msg.pushName?.trim() || null,
                         timestamp: Date.now()
                     });
                 }
             }
+
 
 
             // 4. Skip offline backlog before reacting
