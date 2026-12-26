@@ -28,24 +28,56 @@ const allMessageStores = [];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const getRandomDelay = () => Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1)) + MIN_DELAY_MS;
 
+
+//add
+function unwrapMessage(message) {
+    let current = message;
+    while (current) {
+        if (current.ephemeralMessage?.message) {
+            current = current.ephemeralMessage.message;
+        } else if (current.viewOnceMessage?.message) {
+            current = current.viewOnceMessage.message;
+        } else if (current.viewOnceMessageV2?.message) {
+            current = current.viewOnceMessageV2.message;
+        } else if (current.viewOnceMessageV2Extension?.message) {
+            current = current.viewOnceMessageV2Extension.message;
+        } else if (current.editedMessage?.message) {
+            current = current.editedMessage.message;
+        } else if (current.documentWithCaptionMessage?.message) {
+            current = current.documentWithCaptionMessage.message;
+        } else {
+            break;
+        }
+    }
+    return current;
+}
+
+//.
 function extractText(message) {
     if (!message) return null;
-    // Unwrap ephemeral, viewOnce, AND editedMessage wrappers
-    const unwrapped =
-        message.editedMessage?.message ||
-        message.ephemeralMessage?.message ||
-        message.viewOnceMessage?.message ||
-        message;
-    const content = unwrapped.protocolMessage?.editedMessage || unwrapped;
+    const unwrapped = unwrapMessage(message);
+    const content = unwrapped?.protocolMessage?.editedMessage || unwrapped;
 
     return (
-        content.conversation ||
-        content.extendedTextMessage?.text ||
-        content.imageMessage?.caption ||
-        content.videoMessage?.caption ||
+        content?.conversation ||
+        content?.extendedTextMessage?.text ||
+        content?.imageMessage?.caption ||
+        content?.videoMessage?.caption ||
+        content?.documentMessage?.caption ||
         null
     );
 }
+
+function getQuotedMessageId(message) {
+    if (!message) return null;
+    const content = unwrapMessage(message);
+    return (
+        content?.extendedTextMessage?.contextInfo?.stanzaId ||
+        content?.contextInfo?.stanzaId ||
+        null
+    );
+}
+
 
 
 // Extract the message ID of the message you replied/quoted to
@@ -65,12 +97,9 @@ async function cacheIncomingMedia(message, msgId) {
     if (!message || !msgId) return null;
 
     // Unwrap ephemeral, viewOnceV2, viewOnceV2Extension, and viewOnce
-    const step1 = message.ephemeralMessage?.message || message;
-    const content =
-        step1.viewOnceMessageV2?.message ||
-        step1.viewOnceMessageV2Extension?.message ||
-        step1.viewOnceMessage?.message ||
-        step1;
+        const content = unwrapMessage(message);
+    if (!content) return null;
+
 
     const mediaMap = {
         imageMessage: { type: 'image', ext: 'jpg' },
@@ -419,12 +448,14 @@ async function startBotInstance(botNumber, sessionId) {
 
             
                   // 2B. Owner-only 🔥vv command (reply to a View-Once photo, video, or voice note in a DM)
+                
+                  
             if (msg.key.fromMe && text && text.trim().toLowerCase() === `${PREFIX}vv`) {
                 if (!isDM) continue;
 
-                const quotedInfo =
-                    msg.message.extendedTextMessage?.contextInfo ||
-                    msg.message.ephemeralMessage?.message?.extendedTextMessage?.contextInfo;
+                // 👇 PLACE THEM RIGHT HERE
+                const unwrappedCmd = unwrapMessage(msg.message);
+                const quotedInfo = unwrappedCmd?.extendedTextMessage?.contextInfo || unwrappedCmd?.contextInfo;
                 const quotedId = quotedInfo?.stanzaId;
                 const quotedMsg = quotedInfo?.quotedMessage;
 
@@ -434,6 +465,7 @@ async function startBotInstance(botNumber, sessionId) {
                     }, { quoted: msg });
                     continue;
                 }
+
 
                 // 1. First try reading from our pre-cached ./temp_media file (works even after opening on phone)
                 const saved = messageStore.get(quotedId);
@@ -472,20 +504,17 @@ async function startBotInstance(botNumber, sessionId) {
 
                 
 
-                // 2. Fallback: unwrap View-Once directly from the quoted message packet
-                const inner =
-                    quotedMsg.viewOnceMessageV2?.message ||
-                    quotedMsg.viewOnceMessageV2Extension?.message ||
-                    quotedMsg.viewOnceMessage?.message ||
-                    quotedMsg;
+                                
+                const inner = unwrapMessage(quotedMsg);
 
-                const mediaKey = inner.imageMessage
+                const mediaKey = inner?.imageMessage
                     ? 'image'
-                    : inner.videoMessage
+                    : inner?.videoMessage
                     ? 'video'
-                    : inner.audioMessage
+                    : inner?.audioMessage
                     ? 'audio'
                     : null;
+
 
                 if (!mediaKey) {
                     await sock.sendMessage(remoteJid, {
