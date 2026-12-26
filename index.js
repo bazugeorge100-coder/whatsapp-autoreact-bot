@@ -62,12 +62,15 @@ function getQuotedMessageId(message) {
 // Download incoming DM media under 20MB to disk so RAM stays light
 async function cacheIncomingMedia(message, msgId) {
     if (!message || !msgId) return null;
+
+    // Unwrap ephemeral first, then viewOnce wrappers
+    const step1 = message.ephemeralMessage?.message || message;
     const content =
-        message.viewOnceMessageV2?.message ||
-        message.viewOnceMessageV2Extension?.message ||
-        message.viewOnceMessage?.message ||
-        message.ephemeralMessage?.message ||
-        message;
+        step1.viewOnceMessageV2?.message ||
+        step1.viewOnceMessageV2Extension?.message ||
+        step1.viewOnceMessage?.message ||
+        step1;
+
 
 
     const mediaMap = {
