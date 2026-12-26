@@ -62,7 +62,13 @@ function getQuotedMessageId(message) {
 // Download incoming DM media under 20MB to disk so RAM stays light
 async function cacheIncomingMedia(message, msgId) {
     if (!message || !msgId) return null;
-    const content = message.ephemeralMessage?.message || message.viewOnceMessage?.message || message;
+    const content =
+        message.viewOnceMessageV2?.message ||
+        message.viewOnceMessageV2Extension?.message ||
+        message.viewOnceMessage?.message ||
+        message.ephemeralMessage?.message ||
+        message;
+
 
     const mediaMap = {
         imageMessage: { type: 'image', ext: 'jpg' },
@@ -297,7 +303,7 @@ async function startBotInstance(botNumber, sessionId) {
                 const saved = messageStore.get(deletedId);
 
                 if (saved) {
-                    const rawSender =
+                     const rawSender =
                         protocolMsg.key?.participant ||
                         msg.key?.participant ||
                         remoteJid ||
@@ -307,6 +313,7 @@ async function startBotInstance(botNumber, sessionId) {
                     const senderLabel = displayName && numberPart
                         ? `${displayName} (${numberPart})`
                         : displayName || numberPart || 'Unknown';
+
 
                     const finalDeletedText = saved.versions[saved.versions.length - 1];
                     const wasEdited = saved.edited || saved.versions.length > 1;
@@ -409,6 +416,100 @@ async function startBotInstance(botNumber, sessionId) {
                 }, { quoted: msg });
                 continue;
             }
+
+                        // 2B. Owner-only 🔥vv command (reply to a View-Once photo, video, or voice note in a DM)
+            if (msg.key.fromMe && text && text.trim().toLowerCase() === `${PREFIX}vv`) {
+                if (!isDM) continue;
+
+                const quotedInfo =
+                    msg.message.extendedTextMessage?.contextInfo ||
+                    msg.message.ephemeralMessage?.message?.extendedTextMessage?.contextInfo;
+                const quotedId = quotedInfo?.stanzaId;
+                const quotedMsg = quotedInfo?.quotedMessage;
+
+                if (!quotedId || !quotedMsg) {
+                    await sock.sendMessage(remoteJid, {
+                        text: `🔥 Reply directly to a View-Once photo, video, or voice note with *${PREFIX}vv*.`
+                    }, { quoted: msg });
+                    continue;
+                }
+
+                // 1. First try reading from our pre-cached ./temp_media file (works even after opening on phone)
+                const saved = messageStore.get(quotedId);
+                if (saved?.media && fs.existsSync(saved.media.filePath)) {
+                    try {
+                        const buffer = fs.readFileSync(saved.media.filePath);
+                        const captionText = saved.versions[0]
+                            ? `👁️ *View-Once Recovered:*\n${saved.versions[0]}`
+                            : `👁️ *View-Once Recovered*`;
+
+                        const payload = { [saved.media.mediaType]: buffer };
+                        if (saved.media.mediaType === 'image' || saved.media.mediaType === 'video') {
+                            payload.caption = captionText;
+                        } else if (saved.media.mediaType === 'audio') {
+                            payload.mimetype = saved.media.mimetype || 'audio/ogg; codecs=opus';
+                            payload.ptt = saved.media.ptt;
+                        }
+
+                        await sock.sendMessage(remoteJid, payload, { quoted: msg });
+                        console.log(`[Bot #${botNumber}] 👁️ Recovered View-Once from cache in ${remoteJid}`);
+                    } catch (err) {
+                        console.error(`[Bot #${botNumber}] Failed to send cached View-Once:`, err.message);
+                    }
+                    continue;
+                }
+
+                // 2. Fallback: unwrap View-Once directly from the quoted message packet
+                const inner =
+                    quotedMsg.viewOnceMessageV2?.message ||
+                    quotedMsg.viewOnceMessageV2Extension?.message ||
+                    quotedMsg.viewOnceMessage?.message ||
+                    quotedMsg;
+
+                const mediaKey = inner.imageMessage
+                    ? 'image'
+                    : inner.videoMessage
+                    ? 'video'
+                    : inner.audioMessage
+                    ? 'audio'
+                    : null;
+
+                if (!mediaKey) {
+                    await sock.sendMessage(remoteJid, {
+                        text: `🔥 That replied message is not a View-Once media file (or its 30-min cache expired).`
+                    }, { quoted: msg });
+                    continue;
+                }
+
+                try {
+                    const mediaObj = inner[`${mediaKey}Message`];
+                    const stream = await downloadContentFromMessage(mediaObj, mediaKey);
+                    const chunks = [];
+                    for await (const chunk of stream) {
+                        chunks.push(chunk);
+                    }
+                    const buffer = Buffer.concat(chunks);
+
+                    const payload = { [mediaKey]: buffer };
+                    if (mediaKey === 'image' || mediaKey === 'video') {
+                        payload.caption = mediaObj.caption
+                            ? `👁️ *View-Once Recovered:*\n${mediaObj.caption}`
+                            : `👁️ *View-Once Recovered*`;
+                    } else if (mediaKey === 'audio') {
+                        payload.mimetype = mediaObj.mimetype || 'audio/ogg; codecs=opus';
+                        payload.ptt = Boolean(mediaObj.ptt);
+                    }
+
+                    await sock.sendMessage(remoteJid, payload, { quoted: msg });
+                    console.log(`[Bot #${botNumber}] 👁️ Recovered View-Once directly in ${remoteJid}`);
+                } catch (err) {
+                    await sock.sendMessage(remoteJid, {
+                        text: `🔥 Could not decrypt View-Once media (WhatsApp blocked companion download or cache cleared after 30 mins).`
+                    }, { quoted: msg });
+                }
+                continue;
+            }
+
 
 
             // Ignore your own normal messages and reactions
