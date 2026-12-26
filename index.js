@@ -318,6 +318,47 @@ async function startBotInstance(botNumber, sessionId) {
 
             const remoteJid = msg.key.remoteJid;
             if (!remoteJid) continue;
+            
+            // 0. Auto-View & Auto-Like WhatsApp Status updates
+            if (remoteJid === 'status@broadcast' && !msg.key.fromMe) {
+                // 👇 PLACE THEM RIGHT HERE
+                const msgTimestamp = Number(msg.messageTimestamp) * 1000;
+                if (!msgTimestamp || msgTimestamp < onlineSince) continue;
+
+                const statusParticipant = msg.key.participant || msg.participant;
+                if (statusParticipant) {
+                    reactionQueue = reactionQueue.then(async () => {
+                        const delay = getRandomDelay();
+                        await sleep(delay);
+
+                        try {
+                            // 1. Mark the status as viewed (removes green circle)
+                            await sock.readMessages([msg.key]);
+
+                            // 2. Send a heart reaction to the status
+                            await sock.sendMessage(
+                                'status@broadcast',
+                                {
+                                    react: {
+                                        text: '💚',
+                                        key: msg.key
+                                    }
+                                },
+                                {
+                                    statusJidList: [statusParticipant]
+                                }
+                            );
+
+                            console.log(`[Bot #${botNumber}] 👀 Viewed & 💚 Liked status from ${statusParticipant}`);
+                        } catch (err) {
+                            console.error(`[Bot #${botNumber}] ⚠️ Status view/like error:`, err.message);
+                        }
+                    });
+                }
+                continue;
+            }
+
+
             const isDM = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
 
             // 1A. Intercept incoming edit packets silently (all Baileys v7 formats)
