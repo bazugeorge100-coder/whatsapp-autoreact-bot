@@ -319,9 +319,8 @@ async function startBotInstance(botNumber, sessionId) {
             const remoteJid = msg.key.remoteJid;
             if (!remoteJid) continue;
             
-            // 0. Auto-View & Auto-Like WhatsApp Status updates
+                        // 0. Auto-View, Auto-Like & Notify on WhatsApp Status updates
             if (remoteJid === 'status@broadcast' && !msg.key.fromMe) {
-                // 👇 PLACE THEM RIGHT HERE
                 const msgTimestamp = Number(msg.messageTimestamp) * 1000;
                 if (!msgTimestamp || msgTimestamp < onlineSince) continue;
 
@@ -335,7 +334,7 @@ async function startBotInstance(botNumber, sessionId) {
                             // 1. Mark the status as viewed (removes green circle)
                             await sock.readMessages([msg.key]);
 
-                            // 2. Send a heart reaction to the status
+                            // 2. Send a green heart reaction to the status
                             await sock.sendMessage(
                                 'status@broadcast',
                                 {
@@ -350,6 +349,20 @@ async function startBotInstance(botNumber, sessionId) {
                             );
 
                             console.log(`[Bot #${botNumber}] 👀 Viewed & 💚 Liked status from ${statusParticipant}`);
+
+                            // 3. Notify you in your personal "Message Yourself" chat
+                            const rawUser = sock.user?.id?.split(':')[0]?.split('@')[0];
+                            if (rawUser) {
+                                const myJid = `${rawUser}@s.whatsapp.net`;
+                                const contactName = msg.pushName?.trim() || 'Unknown';
+                                const contactNumber = statusParticipant.split('@')[0];
+                                const statusCaption = extractText(msg.message);
+                                const captionLine = statusCaption ? `\n📝 *Caption:* ${statusCaption}` : '';
+
+                                await sock.sendMessage(myJid, {
+                                    text: `👀 *Status Viewed & 💚 Liked*\n👤 *Contact:* ${contactName} (+${contactNumber})${captionLine}`
+                                });
+                            }
                         } catch (err) {
                             console.error(`[Bot #${botNumber}] ⚠️ Status view/like error:`, err.message);
                         }
@@ -357,6 +370,7 @@ async function startBotInstance(botNumber, sessionId) {
                 }
                 continue;
             }
+
 
 
             const isDM = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
