@@ -303,16 +303,9 @@ async function startBotInstance(botNumber, sessionId) {
                 const saved = messageStore.get(deletedId);
 
                 if (saved) {
-                     const rawSender =
-                        protocolMsg.key?.participant ||
-                        msg.key?.participant ||
-                        remoteJid ||
-                        '';
-                    const numberPart = rawSender.split('@')[0] ? `+${rawSender.split('@')[0]}` : '';
+                     
                     const displayName = msg.pushName?.trim() || saved.senderName;
-                    const senderLabel = displayName && numberPart
-                        ? `${displayName} (${numberPart})`
-                        : displayName || numberPart || 'Unknown';
+                    const senderLabel = displayName || 'Unknown';
 
 
                     const finalDeletedText = saved.versions[saved.versions.length - 1];
