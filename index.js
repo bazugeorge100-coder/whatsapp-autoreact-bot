@@ -7,7 +7,8 @@ import makeWASocket, {
     DisconnectReason,
     fetchLatestBaileysVersion,
     Browsers,
-    downloadContentFromMessage
+    downloadContentFromMessage,
+    downloadMediaMessage
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 
@@ -77,7 +78,10 @@ function getQuotedMessageId(message) {
     );
 }
 
-async function cacheIncomingMedia(message, msgId) {
+
+
+async function cacheIncomingMedia(fullMsg, msgId) {
+    const message = fullMsg?.message;
     if (!message || !msgId) return null;
 
     const content = unwrapMessage(message);
@@ -98,28 +102,47 @@ async function cacheIncomingMedia(message, msgId) {
         const fileLength = Number(mediaObj.fileLength || 0);
         if (fileLength > MAX_MEDIA_BYTES) return null;
 
+        // If WhatsApp omitted `url` but included `directPath`, reconstruct the CDN URL
+        if (!mediaObj.url && mediaObj.directPath) {
+            mediaObj.url = `https://whatsapp.net${mediaObj.directPath}`;
+        }
+
         try {
             if (!fs.existsSync(TEMP_MEDIA_DIR)) {
                 fs.mkdirSync(TEMP_MEDIA_DIR, { recursive: true });
             }
 
-            const stream = await downloadContentFromMessage(mediaObj, info.type);
-            const chunks = [];
-            let totalBytes = 0;
+            let buffer = null;
 
-            for await (const chunk of stream) {
-                totalBytes += chunk.length;
-                if (totalBytes > MAX_MEDIA_BYTES) return null;
-                chunks.push(chunk);
+            // Primary: use Baileys' full downloadMediaMessage (handles unwrapped & v7 CDN paths)
+            try {
+                buffer = await downloadMediaMessage(
+                    { key: fullMsg.key, message: content },
+                    'buffer',
+                    {}
+                );
+            } catch {
+                // Fallback: stream directly from mediaObj
+                const stream = await downloadContentFromMessage(mediaObj, info.type);
+                const chunks = [];
+                let totalBytes = 0;
+                for await (const chunk of stream) {
+                    totalBytes += chunk.length;
+                    if (totalBytes > MAX_MEDIA_BYTES) return null;
+                    chunks.push(chunk);
+                }
+                if (chunks.length > 0) {
+                    buffer = Buffer.concat(chunks);
+                }
             }
 
-            if (chunks.length === 0) return null;
+            if (!buffer || buffer.length === 0 || buffer.length > MAX_MEDIA_BYTES) return null;
 
             const fileName = mediaObj.fileName || `${msgId}.${info.ext}`;
             const filePath = path.join(TEMP_MEDIA_DIR, `${msgId}_${fileName}`);
-            fs.writeFileSync(filePath, Buffer.concat(chunks));
+            fs.writeFileSync(filePath, buffer);
 
-            console.log(`💾 Cached ${info.type} (${(totalBytes / 1024).toFixed(1)} KB) for ${msgId}`);
+            console.log(`💾 Cached ${info.type} (${(buffer.length / 1024).toFixed(1)} KB) for ${msgId}`);
 
             return {
                 mediaType: info.type,
@@ -135,6 +158,8 @@ async function cacheIncomingMedia(message, msgId) {
     }
     return null;
 }
+
+
 
 
 function restoreSession(botNumber, sessionId) {
@@ -524,9 +549,12 @@ async function startBotInstance(botNumber, sessionId) {
             if (msg.message.reactionMessage || protocolMsg) continue;
             if (!isDM) continue;
 
+
+
+            
             // 3. Save incoming DM text & media (<20MB) for 🔥antiedit, 🔥vv & auto-antidelete
             if (msg.key.id) {
-                const cachedMedia = await cacheIncomingMedia(msg.message, msg.key.id);
+                const cachedMedia = await cacheIncomingMedia(msg, msg.key.id);
                 if (text || cachedMedia) {
                     messageStore.set(msg.key.id, {
                         versions: [text || ''],
@@ -537,6 +565,7 @@ async function startBotInstance(botNumber, sessionId) {
                     });
                 }
             }
+
 
             // 4. Skip offline backlog before reacting
             const msgTimestamp = Number(msg.messageTimestamp) * 1000;
