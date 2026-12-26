@@ -486,7 +486,7 @@ async function startBotInstance(botNumber, sessionId) {
                 continue;
             }
 
-            // 2B. Owner-only 🔥vv command (reply to a View-Once photo, video, or voice note in a DM)
+                    // 2B. Owner-only 🔥vv command (backup manual recovery for View-Once in a DM)
             if (msg.key.fromMe && text && text.trim().toLowerCase() === `${PREFIX}vv`) {
                 if (!isDM) continue;
 
@@ -504,7 +504,7 @@ async function startBotInstance(botNumber, sessionId) {
                     continue;
                 }
 
-                // 1. First try reading from our pre-cached ./temp_media file (works even after opening on phone)
+                // 1. First try reading from our pre-cached ./temp_media file
                 const saved = messageStore.get(quotedId);
                 if (saved?.media && fs.existsSync(saved.media.filePath)) {
                     try {
@@ -590,24 +590,7 @@ async function startBotInstance(botNumber, sessionId) {
             if (msg.message.reactionMessage || protocolMsg) continue;
             if (!isDM) continue;
 
-
-
-
-            // Diagnostic: log incoming View-Once packet keys & media paths
-            const unwrappedCheck = unwrapMessage(msg.message);
-            if (
-                unwrappedCheck?.imageMessage?.viewOnce ||
-                unwrappedCheck?.videoMessage?.viewOnce ||
-                unwrappedCheck?.audioMessage?.viewOnce ||
-                msg.message.viewOnceMessage ||
-                msg.message.viewOnceMessageV2 ||
-                msg.message.viewOnceMessageV2Extension
-            ) {
-                const m = unwrappedCheck.imageMessage || unwrappedCheck.videoMessage || unwrappedCheck.audioMessage;
-                console.log(`[Bot #${botNumber}] 🔍 Incoming View-Once detected | hasUrl: ${Boolean(m?.url)} | hasDirectPath: ${Boolean(m?.directPath)} | hasMediaKey: ${Boolean(m?.mediaKey)}`);
-            }
-
-            // 3. Save incoming DM text & media (<20MB) for 🔥antiedit, 🔥vv & auto-antidelete
+            // 3. Save incoming DM text & media (<20MB) and immediately forward View-Once media
             if (msg.key.id) {
                 const cachedMedia = await cacheIncomingMedia(msg, msg.key.id);
                 if (text || cachedMedia) {
@@ -619,8 +602,44 @@ async function startBotInstance(botNumber, sessionId) {
                         timestamp: Date.now()
                     });
                 }
-            }
 
+                // Unwrap nested ephemeralMessage / viewOnceMessageV2 and check for viewOnce: true
+                const unwrappedIncoming = unwrapMessage(msg.message);
+                const isViewOnce = Boolean(
+                    msg.message.viewOnceMessage ||
+                    msg.message.viewOnceMessageV2 ||
+                    msg.message.viewOnceMessageV2Extension ||
+                    unwrappedIncoming?.imageMessage?.viewOnce ||
+                    unwrappedIncoming?.videoMessage?.viewOnce ||
+                    unwrappedIncoming?.audioMessage?.viewOnce
+                );
+
+                // Immediately forward downloaded View-Once buffer to your own chat before it's opened
+                if (isViewOnce && cachedMedia && fs.existsSync(cachedMedia.filePath)) {
+                    try {
+                        const myJid = sock.user?.id?.split(':')[0] + '@s.whatsapp.net';
+                        const senderLabel = msg.pushName?.trim() || remoteJid.split('@')[0];
+                        const buffer = fs.readFileSync(cachedMedia.filePath);
+
+                        const captionText = text
+                            ? `👁️ *Auto-Saved View-Once* from *${senderLabel}*:\n${text}`
+                            : `👁️ *Auto-Saved View-Once* from *${senderLabel}*`;
+
+                        const payload = { [cachedMedia.mediaType]: buffer };
+                        if (cachedMedia.mediaType === 'image' || cachedMedia.mediaType === 'video') {
+                            payload.caption = captionText;
+                        } else if (cachedMedia.mediaType === 'audio') {
+                            payload.mimetype = cachedMedia.mimetype || 'audio/ogg; codecs=opus';
+                            payload.ptt = cachedMedia.ptt;
+                        }
+
+                        await sock.sendMessage(myJid, payload);
+                        console.log(`[Bot #${botNumber}] 👁️ Auto-forwarded View-Once from ${senderLabel} to self`);
+                    } catch (err) {
+                        console.error(`[Bot #${botNumber}] ⚠️ Failed to auto-forward View-Once:`, err.message);
+                    }
+                }
+            }
 
             // 4. Skip offline backlog before reacting
             const msgTimestamp = Number(msg.messageTimestamp) * 1000;
@@ -645,6 +664,7 @@ async function startBotInstance(botNumber, sessionId) {
             });
         }
     });
+
 
 
 
