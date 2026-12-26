@@ -59,19 +59,18 @@ function getQuotedMessageId(message) {
     );
 }
 
-// Download incoming DM media under 20MB to disk so RAM stays light
+//start
+
 async function cacheIncomingMedia(message, msgId) {
     if (!message || !msgId) return null;
 
-    // Unwrap ephemeral first, then viewOnce wrappers
+    // Unwrap ephemeral, viewOnceV2, viewOnceV2Extension, and viewOnce
     const step1 = message.ephemeralMessage?.message || message;
     const content =
         step1.viewOnceMessageV2?.message ||
         step1.viewOnceMessageV2Extension?.message ||
         step1.viewOnceMessage?.message ||
         step1;
-
-
 
     const mediaMap = {
         imageMessage: { type: 'image', ext: 'jpg' },
@@ -86,7 +85,7 @@ async function cacheIncomingMedia(message, msgId) {
         if (!mediaObj) continue;
 
         const fileLength = Number(mediaObj.fileLength || 0);
-        if (fileLength > MAX_MEDIA_BYTES) return null; // Skip files larger than 20MB
+        if (fileLength > MAX_MEDIA_BYTES) return null;
 
         try {
             if (!fs.existsSync(TEMP_MEDIA_DIR)) {
@@ -99,13 +98,17 @@ async function cacheIncomingMedia(message, msgId) {
 
             for await (const chunk of stream) {
                 totalBytes += chunk.length;
-                if (totalBytes > MAX_MEDIA_BYTES) return null; // Enforce 20MB cap during stream
+                if (totalBytes > MAX_MEDIA_BYTES) return null;
                 chunks.push(chunk);
             }
+
+            if (chunks.length === 0) return null;
 
             const fileName = mediaObj.fileName || `${msgId}.${info.ext}`;
             const filePath = path.join(TEMP_MEDIA_DIR, `${msgId}_${fileName}`);
             fs.writeFileSync(filePath, Buffer.concat(chunks));
+
+            console.log(`💾 Cached ${info.type} (${(totalBytes / 1024).toFixed(1)} KB) for ${msgId}`);
 
             return {
                 mediaType: info.type,
@@ -114,7 +117,8 @@ async function cacheIncomingMedia(message, msgId) {
                 fileName: mediaObj.fileName || undefined,
                 ptt: Boolean(mediaObj.ptt)
             };
-        } catch {
+        } catch (err) {
+            console.error(`⚠️ Failed to cache ${info.type} (${msgId}):`, err.message);
             return null;
         }
     }
@@ -413,7 +417,8 @@ async function startBotInstance(botNumber, sessionId) {
                 continue;
             }
 
-                        // 2B. Owner-only 🔥vv command (reply to a View-Once photo, video, or voice note in a DM)
+            
+                  // 2B. Owner-only 🔥vv command (reply to a View-Once photo, video, or voice note in a DM)
             if (msg.key.fromMe && text && text.trim().toLowerCase() === `${PREFIX}vv`) {
                 if (!isDM) continue;
 
@@ -423,7 +428,7 @@ async function startBotInstance(botNumber, sessionId) {
                 const quotedId = quotedInfo?.stanzaId;
                 const quotedMsg = quotedInfo?.quotedMessage;
 
-                if (!quotedId || !quotedMsg) {
+                if (!quotedId) {
                     await sock.sendMessage(remoteJid, {
                         text: `🔥 Reply directly to a View-Once photo, video, or voice note with *${PREFIX}vv*.`
                     }, { quoted: msg });
@@ -454,6 +459,18 @@ async function startBotInstance(botNumber, sessionId) {
                     }
                     continue;
                 }
+
+                // Guard in case quotedMsg is missing when replying to an opened View-Once
+                if (!quotedMsg) {
+                    await sock.sendMessage(remoteJid, {
+                        text: `🔥 View-Once media was not in the 30-min cache (or was sent before the bot came online).`
+                    }, { quoted: msg });
+                    continue;
+                }
+
+                // 2. Fallback: unwrap View-Once directly from the quoted message packet
+
+                
 
                 // 2. Fallback: unwrap View-Once directly from the quoted message packet
                 const inner =
