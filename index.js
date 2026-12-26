@@ -17,7 +17,7 @@ const MAX_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
 const REACTION_EMOJI = '👽';
 const PREFIX = '🔥';
- 
+
 // Timing & 30-minute cleanup settings
 const MIN_DELAY_MS = 1200;                  // 1.2s min reaction delay
 const MAX_DELAY_MS = 2800;                  // 2.8s max reaction delay
@@ -28,8 +28,7 @@ const allMessageStores = [];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const getRandomDelay = () => Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1)) + MIN_DELAY_MS;
 
-
-//add
+// Recursively strip all WhatsApp wrapper layers (ephemeral, viewOnceV2, edited, etc.)
 function unwrapMessage(message) {
     let current = message;
     while (current) {
@@ -52,7 +51,6 @@ function unwrapMessage(message) {
     return current;
 }
 
-//.
 function extractText(message) {
     if (!message) return null;
     const unwrapped = unwrapMessage(message);
@@ -68,6 +66,7 @@ function extractText(message) {
     );
 }
 
+// Extract the message ID of the message you replied/quoted to
 function getQuotedMessageId(message) {
     if (!message) return null;
     const content = unwrapMessage(message);
@@ -78,28 +77,11 @@ function getQuotedMessageId(message) {
     );
 }
 
-
-
-// Extract the message ID of the message you replied/quoted to
-function getQuotedMessageId(message) {
-    if (!message) return null;
-    const content = message.ephemeralMessage?.message || message.viewOnceMessage?.message || message;
-    return (
-        content.extendedTextMessage?.contextInfo?.stanzaId ||
-        content.contextInfo?.stanzaId ||
-        null
-    );
-}
-
-//start
-
 async function cacheIncomingMedia(message, msgId) {
     if (!message || !msgId) return null;
 
-    // Unwrap ephemeral, viewOnceV2, viewOnceV2Extension, and viewOnce
-        const content = unwrapMessage(message);
+    const content = unwrapMessage(message);
     if (!content) return null;
-
 
     const mediaMap = {
         imageMessage: { type: 'image', ext: 'jpg' },
@@ -154,7 +136,7 @@ async function cacheIncomingMedia(message, msgId) {
     return null;
 }
 
-//end
+
 function restoreSession(botNumber, sessionId) {
     const sessionDir = path.join(BASE_SESSION_DIR, `bot_${botNumber}`);
 
@@ -180,13 +162,14 @@ function restoreSession(botNumber, sessionId) {
     return sessionDir;
 }
 
-// Automatically free RAM message cache and temporary session files every 30 minutes
+// Automatically free RAM message cache and temporary files every 30 minutes
 function startDatabaseCleanup() {
     setInterval(() => {
         const now = Date.now();
         let clearedMessages = 0;
         let deletedDiskFiles = 0;
 
+        // 1. Clear RAM message store
         for (const store of allMessageStores) {
             for (const [msgId, data] of store.entries()) {
                 if (now - data.timestamp > CLEANUP_INTERVAL_MS) {
@@ -196,6 +179,7 @@ function startDatabaseCleanup() {
             }
         }
 
+        // 2. Delete old session pre-keys (keep creds.json)
         if (fs.existsSync(BASE_SESSION_DIR)) {
             const botFolders = fs.readdirSync(BASE_SESSION_DIR);
             for (const folder of botFolders) {
@@ -216,8 +200,7 @@ function startDatabaseCleanup() {
             }
         }
 
-
-                // 3. Delete cached media files older than 30 minutes
+        // 3. Delete cached media files older than 30 minutes
         if (fs.existsSync(TEMP_MEDIA_DIR)) {
             const mediaFiles = fs.readdirSync(TEMP_MEDIA_DIR);
             for (const file of mediaFiles) {
@@ -230,8 +213,6 @@ function startDatabaseCleanup() {
             }
         }
 
-
-        
         console.log(`🧹 [30-Min Cleanup] Freed ${clearedMessages} cached messages & ${deletedDiskFiles} temp files.`);
     }, CLEANUP_INTERVAL_MS);
 }
@@ -242,6 +223,7 @@ async function startBotInstance(botNumber, sessionId) {
 
     let onlineSince = Date.now();
     let reactionQueue = Promise.resolve();
+    let keepAliveTimer = null;
 
     // Stores original + edited versions of messages (auto-cleared every 30 mins)
     const messageStore = new Map();
@@ -265,6 +247,8 @@ async function startBotInstance(botNumber, sessionId) {
     sock.ev.on('connection.update', (update) => {
         const { connection, lastDisconnect } = update;
         if (connection === 'close') {
+            if (keepAliveTimer) clearInterval(keepAliveTimer);
+
             const statusCode = lastDisconnect?.error?.output?.statusCode;
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
@@ -274,28 +258,24 @@ async function startBotInstance(botNumber, sessionId) {
             } else {
                 console.log(`[Bot #${botNumber}] ❌ Logged out. Update SESSION_ID_${botNumber} in .env and delete ${sessionDir}.`);
             }
-            
-                } else if (connection === 'open') {
+        } else if (connection === 'open') {
             onlineSince = Date.now();
-            console.log(`[Bot #${botNumber}] ✅ Online! Auto-React (${REACTION_EMOJI}) & ${PREFIX}antiedit ready.`);
+            console.log(`[Bot #${botNumber}] ✅ Online! Auto-React (${REACTION_EMOJI}), ${PREFIX}antiedit & ${PREFIX}vv ready.`);
 
             // Keep WhatsApp WebSocket alive so it doesn't silently stall
-            setInterval(() => {
+            if (keepAliveTimer) clearInterval(keepAliveTimer);
+            keepAliveTimer = setInterval(() => {
                 sock.sendPresenceUpdate('unavailable').catch(() => {});
             }, 15 * 60 * 1000);
         }
-
     });
 
-//part 2   
-
-    
-     // Silently record edits in memory so you can reveal them on demand
-        function recordEdit(msgId, editedProtoMsg) {
+    // Silently record edits in memory so you can reveal them on demand
+    function recordEdit(msgId, editedProtoMsg) {
         const saved = messageStore.get(msgId);
         if (!saved) return;
 
-        saved.edited = true; // Mark as edited immediately when WhatsApp sends an edit packet
+        saved.edited = true;
         const newText = extractText(editedProtoMsg);
         if (newText && saved.versions[saved.versions.length - 1] !== newText) {
             saved.versions.push(newText);
@@ -303,18 +283,19 @@ async function startBotInstance(botNumber, sessionId) {
         console.log(`[Bot #${botNumber}] 🕵️ Logged edit for message ${msgId}`);
     }
 
-    
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+
+        sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify') return;
 
         for (const msg of messages) {
             if (!msg.message) continue;
 
             const remoteJid = msg.key.remoteJid;
+            if (!remoteJid) continue;
             const isDM = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
 
-                       // 1. Intercept incoming edit packets silently (all Baileys v7 formats)
+            // 1A. Intercept incoming edit packets silently (all Baileys v7 formats)
             const editedWrapper = msg.message.editedMessage?.message?.protocolMessage;
             const protocolMsg = msg.message.protocolMessage || editedWrapper;
             const isEditPacket =
@@ -326,9 +307,8 @@ async function startBotInstance(botNumber, sessionId) {
                 recordEdit(protocolMsg.key.id, protocolMsg.editedMessage);
                 continue;
             }
-                       
-                    
-            // 1B. Auto-recover deleted text & media with "Deleted by:" name + number
+
+            // 1B. Auto-recover deleted text & media with "Deleted by:" name
             const isDeletePacket =
                 protocolMsg &&
                 (protocolMsg.type === 0 || protocolMsg.type === 'REVOKE') &&
@@ -339,10 +319,8 @@ async function startBotInstance(botNumber, sessionId) {
                 const saved = messageStore.get(deletedId);
 
                 if (saved) {
-                     
                     const displayName = msg.pushName?.trim() || saved.senderName;
                     const senderLabel = displayName || 'Unknown';
-
 
                     const finalDeletedText = saved.versions[saved.versions.length - 1];
                     const wasEdited = saved.edited || saved.versions.length > 1;
@@ -390,10 +368,7 @@ async function startBotInstance(botNumber, sessionId) {
                 continue;
             }
 
-
-
-
-                        // 2. Owner-only 🔥antiedit command (triggered when YOU reply to an edited message)
+            // 2A. Owner-only 🔥antiedit command (triggered when YOU reply to an edited message)
             const text = extractText(msg.message);
             if (msg.key.fromMe && text && text.trim().toLowerCase() === `${PREFIX}antiedit`) {
                 const quotedId = getQuotedMessageId(msg.message);
@@ -413,10 +388,10 @@ async function startBotInstance(botNumber, sessionId) {
                     continue;
                 }
 
-                // Compare the quoted text on screen against the original cached text
+                const unwrappedCmd = unwrapMessage(msg.message);
                 const quotedMsgObj =
-                    msg.message.extendedTextMessage?.contextInfo?.quotedMessage ||
-                    msg.message.ephemeralMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+                    unwrappedCmd?.extendedTextMessage?.contextInfo?.quotedMessage ||
+                    unwrappedCmd?.contextInfo?.quotedMessage;
                 const currentQuotedText = extractText(quotedMsgObj);
 
                 const wasEdited =
@@ -431,7 +406,6 @@ async function startBotInstance(botNumber, sessionId) {
                     continue;
                 }
 
-                // Show exact original message (plus any middle edits if edited multiple times)
                 const originalText = saved.versions[0];
                 const replyLines = [`🕵️ *Original Message:*\n${originalText}`];
 
@@ -446,16 +420,14 @@ async function startBotInstance(botNumber, sessionId) {
                 continue;
             }
 
-            
-                  // 2B. Owner-only 🔥vv command (reply to a View-Once photo, video, or voice note in a DM)
-                
-                  
+            // 2B. Owner-only 🔥vv command (reply to a View-Once photo, video, or voice note in a DM)
             if (msg.key.fromMe && text && text.trim().toLowerCase() === `${PREFIX}vv`) {
                 if (!isDM) continue;
 
-                // 👇 PLACE THEM RIGHT HERE
                 const unwrappedCmd = unwrapMessage(msg.message);
-                const quotedInfo = unwrappedCmd?.extendedTextMessage?.contextInfo || unwrappedCmd?.contextInfo;
+                const quotedInfo =
+                    unwrappedCmd?.extendedTextMessage?.contextInfo ||
+                    unwrappedCmd?.contextInfo;
                 const quotedId = quotedInfo?.stanzaId;
                 const quotedMsg = quotedInfo?.quotedMessage;
 
@@ -465,7 +437,6 @@ async function startBotInstance(botNumber, sessionId) {
                     }, { quoted: msg });
                     continue;
                 }
-
 
                 // 1. First try reading from our pre-cached ./temp_media file (works even after opening on phone)
                 const saved = messageStore.get(quotedId);
@@ -501,10 +472,6 @@ async function startBotInstance(botNumber, sessionId) {
                 }
 
                 // 2. Fallback: unwrap View-Once directly from the quoted message packet
-
-                
-
-                                
                 const inner = unwrapMessage(quotedMsg);
 
                 const mediaKey = inner?.imageMessage
@@ -514,7 +481,6 @@ async function startBotInstance(botNumber, sessionId) {
                     : inner?.audioMessage
                     ? 'audio'
                     : null;
-
 
                 if (!mediaKey) {
                     await sock.sendMessage(remoteJid, {
@@ -545,21 +511,20 @@ async function startBotInstance(botNumber, sessionId) {
                     await sock.sendMessage(remoteJid, payload, { quoted: msg });
                     console.log(`[Bot #${botNumber}] 👁️ Recovered View-Once directly in ${remoteJid}`);
                 } catch (err) {
+                    console.error(`[Bot #${botNumber}] ❌ View-Once direct decrypt error:`, err.message);
                     await sock.sendMessage(remoteJid, {
-                        text: `🔥 Could not decrypt View-Once media (WhatsApp blocked companion download or cache cleared after 30 mins).`
+                        text: `🔥 Could not decrypt View-Once media (${err.message}).`
                     }, { quoted: msg });
                 }
                 continue;
             }
-
-
 
             // Ignore your own normal messages and reactions
             if (msg.key.fromMe) continue;
             if (msg.message.reactionMessage || protocolMsg) continue;
             if (!isDM) continue;
 
-                         // 3. Save incoming DM text & media (<20MB) for 🔥antiedit & auto-antidelete
+            // 3. Save incoming DM text & media (<20MB) for 🔥antiedit, 🔥vv & auto-antidelete
             if (msg.key.id) {
                 const cachedMedia = await cacheIncomingMedia(msg.message, msg.key.id);
                 if (text || cachedMedia) {
@@ -572,8 +537,6 @@ async function startBotInstance(botNumber, sessionId) {
                     });
                 }
             }
-
-
 
             // 4. Skip offline backlog before reacting
             const msgTimestamp = Number(msg.messageTimestamp) * 1000;
@@ -599,7 +562,8 @@ async function startBotInstance(botNumber, sessionId) {
         }
     });
 
-    // Backup listener for edit updates delivered via messages.update
+
+
         // Backup listener for edit updates delivered via messages.update
     sock.ev.on('messages.update', (updates) => {
         if (!Array.isArray(updates)) return;
@@ -609,7 +573,6 @@ async function startBotInstance(botNumber, sessionId) {
             }
         }
     });
-
 }
 
 async function startAllBots() {
@@ -639,12 +602,10 @@ async function startAllBots() {
 const PORT = process.env.PORT || 3000;
 http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('Multi-Bot Auto-Reactor & Anti-Edit is running!');
+    res.end('Multi-Bot Auto-Reactor, Anti-Edit & View-Once is running!');
 }).listen(PORT, () => {
     console.log(`🌐 Health check server listening on port ${PORT}`);
 });
-
-
 
 // Prevent unhandled socket errors from silently freezing the process
 process.on('uncaughtException', (err) => {
@@ -662,7 +623,7 @@ if (PUBLIC_URL) {
     }, 10 * 60 * 1000);
 }
 
-
 startAllBots();
-   
+
+            
 
