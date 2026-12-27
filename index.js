@@ -127,7 +127,6 @@ async function cacheIncomingMedia(message, msgId) {
     }
     return null;
 }
-
 //part 2
 
 function restoreSession(botNumber, sessionId) {
@@ -155,14 +154,12 @@ function restoreSession(botNumber, sessionId) {
     return sessionDir;
 }
 
-// Automatically free RAM message cache and temporary files every 30 minutes
 function startDatabaseCleanup() {
     setInterval(() => {
         const now = Date.now();
         let clearedMessages = 0;
         let deletedDiskFiles = 0;
 
-        // 1. Clear RAM message store
         for (const store of allMessageStores) {
             for (const [msgId, data] of store.entries()) {
                 if (now - data.timestamp > CLEANUP_INTERVAL_MS) {
@@ -172,7 +169,6 @@ function startDatabaseCleanup() {
             }
         }
 
-        // 2. Delete old session pre-keys (keep creds.json)
         if (fs.existsSync(BASE_SESSION_DIR)) {
             const botFolders = fs.readdirSync(BASE_SESSION_DIR);
             for (const folder of botFolders) {
@@ -193,7 +189,6 @@ function startDatabaseCleanup() {
             }
         }
 
-        // 3. Delete cached media files older than 30 minutes
         if (fs.existsSync(TEMP_MEDIA_DIR)) {
             const mediaFiles = fs.readdirSync(TEMP_MEDIA_DIR);
             for (const file of mediaFiles) {
@@ -211,10 +206,7 @@ function startDatabaseCleanup() {
 }
 
 
-
-
 //part 3
-
 
 async function startBotInstance(botNumber, sessionId) {
     const sessionDir = restoreSession(botNumber, sessionId);
@@ -224,7 +216,7 @@ async function startBotInstance(botNumber, sessionId) {
     let reactionQueue = Promise.resolve();
     let keepAliveTimer = null;
 
-    // Isolated per-account runtime settings (each SESSION_ID has its own independent settings)
+    // Isolated per-account runtime settings (each SESSION_ID has its own independent state)
     let botActive = true;                  // Master power switch (ON initially)
     let ghostModeEnabled = false;          // Ghost mode (hides Online & blocks blue ticks)
     let recordingIndicatorEnabled = false; // OFF initially (10s "recording audio...")
@@ -238,7 +230,6 @@ async function startBotInstance(botNumber, sessionId) {
     const viewedStatuses = new Set();
     const botSentIds = new Set();          // Tracks bot-sent messages so bots never trigger on each other
 
-    // Stores original + edited versions of messages (auto-cleared every 30 mins)
     const messageStore = new Map();
     allMessageStores.push(messageStore);
 
@@ -275,7 +266,6 @@ async function startBotInstance(botNumber, sessionId) {
             onlineSince = Date.now();
             console.log(`[Bot #${botNumber}] ✅ Online! Auto-React (${currentReactionEmoji}), ${PREFIX}menu & Auto-Status (OFF) ready.`);
 
-            // Keep WhatsApp WebSocket alive so it doesn't silently stall
             if (keepAliveTimer) clearInterval(keepAliveTimer);
             keepAliveTimer = setInterval(() => {
                 sock.sendPresenceUpdate('unavailable').catch(() => {});
@@ -283,7 +273,6 @@ async function startBotInstance(botNumber, sessionId) {
         }
     });
 
-    // Silently record edits in memory so you can reveal them on demand
     function recordEdit(msgId, editedProtoMsg) {
         const saved = messageStore.get(msgId);
         if (!saved) return;
@@ -299,9 +288,7 @@ async function startBotInstance(botNumber, sessionId) {
 
     //part 4
 
-
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        // Listen to both 'notify' and 'append' so no status updates are ever skipped
+        sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify' && type !== 'append') return;
 
         for (const msg of messages) {
@@ -313,22 +300,23 @@ async function startBotInstance(botNumber, sessionId) {
             // Master silence gate: if botActive is false, do nothing except listen for owner wake-up command
             if (!botActive && !msg.key.fromMe) continue;
 
-            // 0. Auto-View & Auto-Like WhatsApp Status (OFF initially, silent—no DM notifications)
+            // 0. Auto-View & Auto-Like WhatsApp Status (Fixed for Baileys v7)
             if (remoteJid === 'status@broadcast') {
                 if (!botActive || !autoStatusEnabled || msg.key.fromMe) continue;
 
                 const statusId = msg.key.id;
                 if (statusId && viewedStatuses.has(statusId)) continue;
 
-                const msgTimestamp = Number(msg.messageTimestamp) * 1000;
-                if (!msgTimestamp || msgTimestamp < onlineSince) continue;
+                const rawTs = Number(msg.messageTimestamp);
+                const msgTimestamp = rawTs > 1e12 ? rawTs : rawTs * 1000;
+                if (msgTimestamp && msgTimestamp < onlineSince - 10000) continue;
 
                 const statusParticipant =
                     msg.key.participant ||
                     msg.key.participantAlt ||
                     msg.participant;
 
-                if (statusParticipant) {
+                if (statusParticipant && statusParticipant !== 'status@broadcast') {
                     if (statusId) {
                         viewedStatuses.add(statusId);
                         if (viewedStatuses.size > 500) {
@@ -337,28 +325,31 @@ async function startBotInstance(botNumber, sessionId) {
                         }
                     }
 
+                    const statusKey = {
+                        remoteJid: 'status@broadcast',
+                        id: statusId,
+                        participant: statusParticipant,
+                        fromMe: false
+                    };
+
                     reactionQueue = reactionQueue.then(async () => {
                         const delay = getRandomDelay();
                         await sleep(delay);
 
                         try {
-                            // 1. Mark status as viewed (removes green circle)
-                            await sock.readMessages([msg.key]);
-
-                            // 2. React with currentStatusEmoji
+                            await sock.readMessages([statusKey]);
                             await sock.sendMessage(
                                 'status@broadcast',
                                 {
                                     react: {
                                         text: currentStatusEmoji,
-                                        key: msg.key
+                                        key: statusKey
                                     }
                                 },
                                 {
                                     statusJidList: [statusParticipant]
                                 }
                             );
-
                             console.log(`[Bot #${botNumber}] 👀 Viewed & ${currentStatusEmoji} Liked status from ${statusParticipant}`);
                         } catch (err) {
                             console.error(`[Bot #${botNumber}] ⚠️ Status view/like error:`, err.message);
@@ -368,15 +359,15 @@ async function startBotInstance(botNumber, sessionId) {
                 continue;
             }
 
-            // Only process real-time 'notify' events for regular chats
-            if (type !== 'notify') continue;
+            // Allow both 'notify' AND your own self-chat commands ('append' with fromMe)
+            if (type !== 'notify' && !msg.key.fromMe) continue;
 
             const isDM = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
 
 
-//part 5
+            //part 5
 
-               // 1A. Intercept incoming edit packets silently (all Baileys v7 formats)
+                        // 1A. Intercept incoming edit packets silently (all Baileys v7 formats)
             const editedWrapper = msg.message.editedMessage?.message?.protocolMessage;
             const protocolMsg = msg.message.protocolMessage || editedWrapper;
             const isEditPacket =
@@ -454,83 +445,90 @@ async function startBotInstance(botNumber, sessionId) {
             }
 
 
-
             //part 6
 
-            const text = extractText(msg.message);
 
-            // Ignore messages generated automatically by this bot instance
-            if (msg.key.id && botSentIds.has(msg.key.id)) continue;
+                        // 1A. Intercept incoming edit packets silently (all Baileys v7 formats)
+            const editedWrapper = msg.message.editedMessage?.message?.protocolMessage;
+            const protocolMsg = msg.message.protocolMessage || editedWrapper;
+            const isEditPacket =
+                protocolMsg &&
+                (protocolMsg.type === 14 || protocolMsg.type === 'MESSAGE_EDIT') &&
+                protocolMsg.key?.id;
 
-            // Public Command: 🔥menu (works for everyone while bot is awake, or for you anytime)
-            if (text && (botActive || msg.key.fromMe)) {
-                const normalizedMenuCheck = text.trim().replace(/\s+/g, '').toLowerCase();
-                if (normalizedMenuCheck === `${PREFIX}menu`) {
-                    const menuText = [
-                        `🤖 *BOT CONTROL MENU*`,
-                        ``,
-                        `🌐 *Public Commands:*`,
-                        `• *${PREFIX}menu* — Show this command list`,
-                        ``,
-                        `🔐 *Owner Commands:*`,
-                        `• *${PREFIX}bot on / off* — Wake up or silence the bot completely`,
-                        `• *${PREFIX}wake* — Ping Render server URL to keep it awake`,
-                        `• *${PREFIX}ghost on / off* — Ghost mode (hide Online & block blue ticks)`,
-                        `• *${PREFIX}rec on / off* — Toggle 10s "recording audio..." on DMs`,
-                        `• *${PREFIX}typing on / off* — Toggle 10s "typing..." on DMs`,
-                        `• *${PREFIX}save* — Reply to any status photo/video to save it`,
-                        `• *${PREFIX}clear* — Wipe RAM message cache & temp media now`,
-                        `• *${PREFIX}ping* — Check bot speed & uptime`,
-                        `• *${PREFIX}pp* (or *${PREFIX}getpp*) — Download profile picture`,
-                        `• *${PREFIX}tagall* / *${PREFIX}hidetag <msg>* — Mention all group members`,
-                        `• *${PREFIX}hack* — Animated prank (sends each prank step separately)`,
-                        `• *${PREFIX}status on / off* — Toggle Auto-Status View & Like`,
-                        `• *${PREFIX}statusemoji ❤️* — Change status reaction emoji`,
-                        `• *${PREFIX}react on / off* — Toggle DM auto-reactions`,
-                        `• *${PREFIX}emoji ❤️* (or *${PREFIX}❤️*) — Change DM reaction emoji`,
-                        `• *${PREFIX}antidelete on / off* — Toggle deleted message recovery`,
-                        `• *${PREFIX}antiedit* — Reply to an edited message to reveal original`,
-                        ``,
-                        `📊 *Live Status (Bot #${botNumber}):*`,
-                        `• *Bot Power:* ${botActive ? '✅ ACTIVE' : '🔇 SILENT'}`,
-                        `• *Ghost Mode:* ${ghostModeEnabled ? '👻 ON' : '⏸️ OFF'}`,
-                        `• *10s Recording:* ${recordingIndicatorEnabled ? '🎙️ ON' : '⏸️ OFF'}`,
-                        `• *10s Typing:* ${typingIndicatorEnabled ? '⌨️ ON' : '⏸️ OFF'}`,
-                        `• *Auto-Status:* ${autoStatusEnabled ? '✅ ON' : '⏸️ OFF'} (${currentStatusEmoji})`,
-                        `• *DM Auto-React:* ${autoReactEnabled ? '✅ ON' : '⏸️ OFF'} (${currentReactionEmoji})`,
-                        `• *Auto-AntiDelete:* ${autoDeleteEnabled ? '✅ ON' : '⏸️ OFF'}`
-                    ].join('\n');
-
-                    const sentMenu = await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
-                    if (sentMenu?.key?.id) botSentIds.add(sentMenu.key.id);
-                    continue;
+            if (isEditPacket) {
+                if (botActive) {
+                    recordEdit(protocolMsg.key.id, protocolMsg.editedMessage);
                 }
+                continue;
             }
 
-            // 2. Strict Owner-only Commands (ONLY runs on the specific account that typed the command)
-            const isStrictOwner = Boolean(msg.key.fromMe) && !msg.status;
-            if (isStrictOwner && text && text.trim().startsWith(PREFIX)) {
-                const rawCmd = text.trim();
-                const lowerCmd = rawCmd.toLowerCase();
-                const emojiRegex = /^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*)$/u;
+            // 1B. Auto-recover deleted text & media with "Deleted by:" name
+            const isDeletePacket =
+                protocolMsg &&
+                (protocolMsg.type === 0 || protocolMsg.type === 'REVOKE') &&
+                protocolMsg.key?.id;
 
-                // 20. Master Switch: 🔥bot off / 🔥bot on (total silence)
-                if (lowerCmd === `${PREFIX}bot off` || lowerCmd === `${PREFIX}bot on`) {
-                    botActive = lowerCmd === `${PREFIX}bot on`;
-                    const sentRes = await sock.sendMessage(remoteJid, {
-                        text: botActive
-                            ? `✅ *Bot #${botNumber} is now AWAKE* — all active features resumed.`
-                            : `🔇 *Bot #${botNumber} is now COMPLETELY SILENT* — doing nothing until you type *${PREFIX}bot on*.`
-                    }, { quoted: msg });
-                    if (sentRes?.key?.id) botSentIds.add(sentRes.key.id);
-                    console.log(`[Bot #${botNumber}] 🔌 Master switch set to ${botActive ? 'ON' : 'OFF (SILENT)'}`);
-                    continue;
+            if (isDeletePacket) {
+                if (!botActive || !autoDeleteEnabled) continue;
+
+                const deletedId = protocolMsg.key.id;
+                const saved = messageStore.get(deletedId);
+
+                if (saved) {
+                    const displayName = msg.pushName?.trim() || saved.senderName;
+                    const senderLabel = displayName || 'Unknown';
+
+                    const finalDeletedText = saved.versions[saved.versions.length - 1];
+                    const wasEdited = saved.edited || saved.versions.length > 1;
+                    const editNote = wasEdited && saved.versions[0] ? `\n_(Originally: ${saved.versions[0]})_` : '';
+                    const deletedByLine = `\n_Deleted by: ${senderLabel}_`;
+
+                    try {
+                        if (saved.media && fs.existsSync(saved.media.filePath)) {
+                            const buffer = fs.readFileSync(saved.media.filePath);
+                            const captionText = finalDeletedText
+                                ? `🗑️ *Deleted Media:*\n${finalDeletedText}${editNote}${deletedByLine}`
+                                : `🗑️ *Deleted Media*${deletedByLine}`;
+
+                            const payload = { [saved.media.mediaType]: buffer };
+                            if (saved.media.mediaType === 'image' || saved.media.mediaType === 'video') {
+                                payload.caption = captionText;
+                            } else if (saved.media.mediaType === 'audio') {
+                                payload.mimetype = saved.media.mimetype || 'audio/ogg; codecs=opus';
+                                payload.ptt = saved.media.ptt;
+                            } else if (saved.media.mediaType === 'document') {
+                                payload.mimetype = saved.media.mimetype || 'application/octet-stream';
+                                payload.fileName = saved.media.fileName || 'deleted_file';
+                                payload.caption = captionText;
+                            }
+
+                            await sock.sendMessage(remoteJid, payload);
+
+                            // Audio & stickers don't support captions, so send a quick follow-up tag
+                            if (saved.media.mediaType === 'audio' || saved.media.mediaType === 'sticker') {
+                                const mediaLabel = saved.media.mediaType === 'audio' ? 'voice note / audio' : 'sticker';
+                                await sock.sendMessage(remoteJid, {
+                                    text: `🗑️ _Deleted ${mediaLabel} — Deleted by: ${senderLabel}_`
+                                });
+                            }
+                        } else if (finalDeletedText) {
+                            await sock.sendMessage(remoteJid, {
+                                text: `🗑️ *Deleted Message:*\n${finalDeletedText}${editNote}${deletedByLine}`
+                            });
+                        }
+                        console.log(`[Bot #${botNumber}] 🗑️ Auto-recovered deleted item in ${remoteJid} (by ${senderLabel})`);
+                    } catch (err) {
+                        console.error(`[Bot #${botNumber}] Failed to recover deleted item:`, err.message);
+                    }
                 }
+                continue;
+            }
 
 
             //part 7
 
-                                // 2A. 🔥wake (Ping Render server URL to prevent sleep)
+                // 2A. 🔥wake (Ping Render server URL to prevent sleep)
                 if (lowerCmd === `${PREFIX}wake`) {
                     const targetUrl = process.env.RENDER_EXTERNAL_URL || process.env.APP_URL;
                     if (!targetUrl) {
@@ -685,8 +683,9 @@ async function startBotInstance(botNumber, sessionId) {
                 }
 
 
-                //part 8
-                                // 2H. 🔥pp / 🔥getpp (Download HD Profile Picture)
+            //part 8
+
+                           // 2H. 🔥pp / 🔥getpp (Download HD Profile Picture)
                 if (lowerCmd === `${PREFIX}pp` || lowerCmd === `${PREFIX}getpp` || lowerCmd.startsWith(`${PREFIX}pp `) || lowerCmd.startsWith(`${PREFIX}getpp `)) {
                     const unwrappedCmd = unwrapMessage(msg.message);
                     const contextInfo = unwrappedCmd?.extendedTextMessage?.contextInfo || unwrappedCmd?.contextInfo;
@@ -730,7 +729,7 @@ async function startBotInstance(botNumber, sessionId) {
                     continue;
                 }
 
-                // 2I. 🔥tagall & 🔥hidetag (Group Mention Commands — works even if not admin)
+                // 2I. 🔥tagall & 🔥hidetag (Fixed for Baileys v7 group participant objects — works even if not admin)
                 if (lowerCmd === `${PREFIX}tagall` || lowerCmd.startsWith(`${PREFIX}tagall `) || lowerCmd === `${PREFIX}hidetag` || lowerCmd.startsWith(`${PREFIX}hidetag `)) {
                     if (!remoteJid.endsWith('@g.us')) {
                         const sentRes = await sock.sendMessage(remoteJid, {
@@ -742,7 +741,9 @@ async function startBotInstance(botNumber, sessionId) {
 
                     try {
                         const groupMetadata = await sock.groupMetadata(remoteJid);
-                        const participants = groupMetadata.participants.map((p) => p.id);
+                        const participants = (groupMetadata.participants || [])
+                            .map((p) => p.id || p.jid)
+                            .filter(Boolean);
                         const isHidden = lowerCmd.startsWith(`${PREFIX}hidetag`);
                         const customMsg = rawCmd.replace(new RegExp(`^${PREFIX}(?:tagall|hidetag)`, 'i'), '').trim();
 
@@ -764,7 +765,7 @@ async function startBotInstance(botNumber, sessionId) {
                         console.log(`[Bot #${botNumber}] 📢 Tagged ${participants.length} members in ${groupMetadata.subject}`);
                     } catch (err) {
                         const sentRes = await sock.sendMessage(remoteJid, {
-                            text: `🔥 Could not fetch group members (${err.message}).`
+                            text: `🔥 Could not tag group members (${err.message}).`
                         }, { quoted: msg });
                         if (sentRes?.key?.id) botSentIds.add(sentRes.key.id);
                     }
@@ -807,9 +808,8 @@ async function startBotInstance(botNumber, sessionId) {
                 }
 
 
-                //part 9
-
-                             // 2K. 🔥status on / off
+            //part 9
+                            // 2K. 🔥status on / off
                 if (lowerCmd === `${PREFIX}status on` || lowerCmd === `${PREFIX}status off`) {
                     autoStatusEnabled = lowerCmd === `${PREFIX}status on`;
                     const sentRes = await sock.sendMessage(remoteJid, {
@@ -941,8 +941,9 @@ async function startBotInstance(botNumber, sessionId) {
 
 
 
-            //part10
-            // Ignore your own normal messages and reactions
+            //part 10
+
+                     // Ignore your own normal messages and reactions
             if (msg.key.fromMe) continue;
             if (msg.message.reactionMessage || protocolMsg) continue;
             if (!isDM) continue;
@@ -1066,12 +1067,6 @@ if (PUBLIC_URL) {
 }
 
 startAllBots();
-
+   
             
-
-                
-
-                
-
-
-
+            
