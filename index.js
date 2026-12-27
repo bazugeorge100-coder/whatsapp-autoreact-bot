@@ -224,13 +224,15 @@ async function startBotInstance(botNumber, sessionId) {
     let reactionQueue = Promise.resolve();
     let keepAliveTimer = null;
 
-    // Bot runtime settings
+     // Bot runtime settings
     let botActive = true;                  // Master power switch (ON initially)
     let ghostModeEnabled = false;          // Ghost mode (hides Online & blocks blue ticks)
-    let recordingIndicatorEnabled = true;  // Shows "recording audio..." for 10s on DMs
+    let recordingIndicatorEnabled = false; // OFF initially (10s "recording audio...")
+    let typingIndicatorEnabled = false;    // OFF initially (10s "typing...")
     let autoStatusEnabled = false;         // OFF initially
     let autoReactEnabled = true;           // ON initially
     let autoDeleteEnabled = true;          // ON initially
+
     let currentReactionEmoji = DEFAULT_REACTION_EMOJI;
     let currentStatusEmoji = DEFAULT_STATUS_EMOJI;
     const botStartTime = Date.now();
@@ -475,6 +477,11 @@ async function startBotInstance(botNumber, sessionId) {
                     `• *${PREFIX}emoji ❤️* (or *${PREFIX}❤️*) — Change DM reaction emoji`,
                     `• *${PREFIX}antidelete on / off* — Toggle deleted message recovery`,
                     `• *${PREFIX}antiedit* — Reply to an edited message to reveal original`,
+                    `• *${PREFIX}tagall* / *${PREFIX}hidetag <msg>* — Mention everyone in a group`,
+                    `• *${PREFIX}hack* — to export recent charts(DM or reply)`,
+                    `• *${PREFIX}rec on / off* — Toggle 10s "recording audio..." on DMs`,
+                    `• *${PREFIX}typing on / off* — Toggle 10s "typing..." on DMs`,
+
                     ``,
                     `📊 *Live Status:*`,
                     `• *Bot Power:* ${botActive ? '✅ ACTIVE' : '🔇 SILENT'}`,
@@ -483,6 +490,9 @@ async function startBotInstance(botNumber, sessionId) {
                     `• *Auto-Status:* ${autoStatusEnabled ? '✅ ON' : '⏸️ OFF'} (${currentStatusEmoji})`,
                     `• *DM Auto-React:* ${autoReactEnabled ? '✅ ON' : '⏸️ OFF'} (${currentReactionEmoji})`,
                     `• *Auto-AntiDelete:* ${autoDeleteEnabled ? '✅ ON' : '⏸️ OFF'}`
+                    `• *10s Recording:* ${recordingIndicatorEnabled ? '🎙️ ON' : '⏸️ OFF'}`,
+                    `• *10s Typing:* ${typingIndicatorEnabled ? '⌨️ ON' : '⏸️ OFF'}`,
+                  
                 ].join('\n');
 
                 await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
@@ -608,9 +618,10 @@ async function startBotInstance(botNumber, sessionId) {
                     continue;
                 }
 
-                // 2E. 🔥rec on / off (Toggle 10-second "recording audio..." presence on incoming DMs)
+                               // 2E. 🔥rec on / off (Toggle 10-second "recording audio..." presence on incoming DMs)
                 if (lowerCmd === `${PREFIX}rec on` || lowerCmd === `${PREFIX}rec off`) {
                     recordingIndicatorEnabled = lowerCmd === `${PREFIX}rec on`;
+                    if (recordingIndicatorEnabled) typingIndicatorEnabled = false; // Prevent overlap
                     await sock.sendMessage(remoteJid, {
                         text: recordingIndicatorEnabled
                             ? `🎙️ *10s Recording Indicator is now ON* for incoming DMs.`
@@ -618,6 +629,19 @@ async function startBotInstance(botNumber, sessionId) {
                     }, { quoted: msg });
                     continue;
                 }
+
+                // 2E-2. 🔥typing on / off (Toggle 10-second "typing..." presence on incoming DMs)
+                if (lowerCmd === `${PREFIX}typing on` || lowerCmd === `${PREFIX}typing off`) {
+                    typingIndicatorEnabled = lowerCmd === `${PREFIX}typing on`;
+                    if (typingIndicatorEnabled) recordingIndicatorEnabled = false; // Prevent overlap
+                    await sock.sendMessage(remoteJid, {
+                        text: typingIndicatorEnabled
+                            ? `⌨️ *10s Typing Indicator is now ON* for incoming DMs.`
+                            : `⏸️ *10s Typing Indicator is now OFF*.`
+                    }, { quoted: msg });
+                    continue;
+                }
+
 
                 // 2F. 🔥ping (Speed & Uptime)
                 if (lowerCmd === `${PREFIX}ping`) {
@@ -784,6 +808,82 @@ async function startBotInstance(botNumber, sessionId) {
                     continue;
                 }
 
+
+
+                                // 2L-2. 🔥tagall & 🔥hidetag (Group Mention Commands)
+                if (lowerCmd === `${PREFIX}tagall` || lowerCmd.startsWith(`${PREFIX}tagall `) || lowerCmd === `${PREFIX}hidetag` || lowerCmd.startsWith(`${PREFIX}hidetag `)) {
+                    if (!remoteJid.endsWith('@g.us')) {
+                        await sock.sendMessage(remoteJid, {
+                            text: `🔥 *${PREFIX}tagall* and *${PREFIX}hidetag* can only be used inside a WhatsApp group.`
+                        }, { quoted: msg });
+                        continue;
+                    }
+
+                    try {
+                        const groupMetadata = await sock.groupMetadata(remoteJid);
+                        const participants = groupMetadata.participants.map((p) => p.id);
+                        const isHidden = lowerCmd.startsWith(`${PREFIX}hidetag`);
+                        const customMsg = rawCmd.replace(new RegExp(`^${PREFIX}(?:tagall|hidetag)`, 'i'), '').trim();
+
+                        if (isHidden) {
+                            await sock.sendMessage(remoteJid, {
+                                text: customMsg || '📢 *Attention everyone!*',
+                                mentions: participants
+                            });
+                        } else {
+                            const header = customMsg ? `📢 *${customMsg}*\n\n` : `📢 *Group Mention:*\n\n`;
+                            const mentionList = participants.map((jid) => `• @${jid.split('@')[0]}`).join('\n');
+                            await sock.sendMessage(remoteJid, {
+                                text: `${header}${mentionList}`,
+                                mentions: participants
+                            });
+                        }
+                        console.log(`[Bot #${botNumber}] 📢 Tagged ${participants.length} members in ${groupMetadata.subject}`);
+                    } catch (err) {
+                        await sock.sendMessage(remoteJid, {
+                            text: `🔥 Could not fetch group members (${err.message}).`
+                        }, { quoted: msg });
+                    }
+                    continue;
+                }
+
+                // 2L-3. 🔥hack (Harmless Animated Prank Command)
+                if (lowerCmd === `${PREFIX}hack` || lowerCmd.startsWith(`${PREFIX}hack `)) {
+                    const unwrappedCmd = unwrapMessage(msg.message);
+                    const contextInfo = unwrappedCmd?.extendedTextMessage?.contextInfo || unwrappedCmd?.contextInfo;
+                    const argText = rawCmd.slice(`${PREFIX}hack`.length).trim();
+
+                    let targetJid = contextInfo?.participant || contextInfo?.mentionedJid?.[0] || (isDM ? remoteJid : null);
+                    const targetLabel = targetJid ? `@${targetJid.split('@')[0]}` : (argText || 'Target');
+                    const mentions = targetJid ? [targetJid] : [];
+
+                    const stages = [
+                        `💻 *Initializing extracting ${targetLabel}...*\n[██░░░░░░░░] 20%`,
+                        `📡 *Scanning charts       ...*\n[█████░░░░░] 50%`,
+                        `📂 *Extracting 9,412 messages...*\n[████████░░] 80%`,
+                        `✅ *completed ${targetLabel}!*\nFINISHED!`
+                    ];
+
+                    try {
+                        const sentMsg = await sock.sendMessage(remoteJid, {
+                            text: stages[0],
+                            mentions
+                        }, { quoted: msg });
+
+                        for (let i = 1; i < stages.length; i++) {
+                            await sleep(1500);
+                            await sock.sendMessage(remoteJid, {
+                                text: stages[i],
+                                edit: sentMsg.key,
+                                mentions
+                            });
+                        }
+                    } catch (err) {
+                        console.error(`[Bot #${botNumber}] ⚠️ Hack error:`, err.message);
+                    }
+                    continue;
+                }
+
                 // 2M. 🔥emoji <emoji> OR 🔥<emoji> (change DM reaction emoji dynamically)
                 const afterPrefix = rawCmd.slice(PREFIX.length).trim();
                 const emojiCandidate = afterPrefix.toLowerCase().startsWith('emoji')
@@ -826,11 +926,12 @@ async function startBotInstance(botNumber, sessionId) {
             const msgTimestamp = Number(msg.messageTimestamp) * 1000;
             if (!msgTimestamp || msgTimestamp < onlineSince) continue;
 
-            // 4B. Show "recording audio..." for 10 seconds when someone texts you
-            if (recordingIndicatorEnabled) {
+                       // 4B. Show "recording audio..." or "typing..." for 10 seconds when someone texts you
+            if (recordingIndicatorEnabled || typingIndicatorEnabled) {
+                const presenceType = recordingIndicatorEnabled ? 'recording' : 'composing';
                 (async () => {
                     try {
-                        await sock.sendPresenceUpdate('recording', remoteJid);
+                        await sock.sendPresenceUpdate(presenceType, remoteJid);
                         await sleep(10000); // 10 seconds
                         await sock.sendPresenceUpdate('paused', remoteJid);
                         if (ghostModeEnabled) {
@@ -839,6 +940,7 @@ async function startBotInstance(botNumber, sessionId) {
                     } catch {}
                 })();
             }
+
 
             // 5. Auto-react to every incoming DM if enabled
             if (!autoReactEnabled) continue;
