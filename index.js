@@ -233,6 +233,7 @@ async function startBotInstance(botNumber, sessionId) {
     let currentStatusEmoji = DEFAULT_STATUS_EMOJI;
     const botStartTime = Date.now();
     const viewedStatuses = new Set();
+    const botSentIds = new Set(); // Prevents the bot from ever triggering on its own messages
 
     // Stores original + edited versions of messages (auto-cleared every 30 mins)
     const messageStore = new Map();
@@ -452,13 +453,19 @@ async function startBotInstance(botNumber, sessionId) {
             }
 
 
-                        const text = extractText(msg.message);
+            
+                const text = extractText(msg.message);
+            
 
-            // Public Command: 🔥menu (works for everyone while bot is awake, or for you anytime)
+            // Ignore messages sent automatically by this bot instance (prevents self/cross-triggers)
+            if (msg.key.id && botSentIds.has(msg.key.id)) continue;
+
+            // Public Command: 🔥menu (only triggers if exact message is 🔥menu, never on quoted text)
             if (text && (botActive || msg.key.fromMe)) {
                 const normalizedMenuCheck = text.trim().replace(/\s+/g, '').toLowerCase();
                 if (normalizedMenuCheck === `${PREFIX}menu`) {
                     const menuText = [
+                        // ... (keep your existing menuText lines here) ...
                         `🤖 *BOT CONTROL MENU*`,
                         ``,
                         `🌐 *Public Commands:*`,
@@ -492,17 +499,16 @@ async function startBotInstance(botNumber, sessionId) {
                         `• *DM Auto-React:* ${autoReactEnabled ? '✅ ON' : '⏸️ OFF'} (${currentReactionEmoji})`,
                         `• *Auto-AntiDelete:* ${autoDeleteEnabled ? '✅ ON' : '⏸️ OFF'}`
                     ].join('\n');
-
-                    await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
+                    
+                   const sentMenu = await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
+                    if (sentMenu?.key?.id) botSentIds.add(sentMenu.key.id);
                     continue;
                 }
             }
 
-            // 2. Owner-only Commands
-            if (msg.key.fromMe && text && text.trim().startsWith(PREFIX)) {
-                const rawCmd = text.trim();
-                const lowerCmd = rawCmd.toLowerCase();
-                const emojiRegex = /^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*)$/u;
+            // 2. Strict Owner-only Commands (ONLY runs on the specific bot account that typed the command)
+            const isStrictOwner = Boolean(msg.key.fromMe) && !msg.status;
+            if (isStrictOwner && text && text.trim().startsWith(PREFIX)) {
 
                 // 20. Master Switch: 🔥bot off / 🔥bot on (total silence)
                 if (lowerCmd === `${PREFIX}bot off` || lowerCmd === `${PREFIX}bot on`) {
