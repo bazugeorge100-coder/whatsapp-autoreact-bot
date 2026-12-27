@@ -7,8 +7,7 @@ import makeWASocket, {
     DisconnectReason,
     fetchLatestBaileysVersion,
     Browsers,
-    downloadContentFromMessage,
-    downloadMediaMessage
+    downloadContentFromMessage
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 
@@ -16,7 +15,7 @@ const BASE_SESSION_DIR = './sessions';
 const TEMP_MEDIA_DIR = './temp_media';
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
-const REACTION_EMOJI = '👽';
+const DEFAULT_REACTION_EMOJI = '👽';
 const PREFIX = '🔥';
 
 // Timing & 30-minute cleanup settings
@@ -29,18 +28,12 @@ const allMessageStores = [];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const getRandomDelay = () => Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1)) + MIN_DELAY_MS;
 
-// Recursively strip all WhatsApp wrapper layers (ephemeral, viewOnceV2, edited, etc.)
+// Recursively strip WhatsApp wrapper layers (ephemeral, edited, documentWithCaption)
 function unwrapMessage(message) {
     let current = message;
     while (current) {
         if (current.ephemeralMessage?.message) {
             current = current.ephemeralMessage.message;
-        } else if (current.viewOnceMessage?.message) {
-            current = current.viewOnceMessage.message;
-        } else if (current.viewOnceMessageV2?.message) {
-            current = current.viewOnceMessageV2.message;
-        } else if (current.viewOnceMessageV2Extension?.message) {
-            current = current.viewOnceMessageV2Extension.message;
         } else if (current.editedMessage?.message) {
             current = current.editedMessage.message;
         } else if (current.documentWithCaptionMessage?.message) {
@@ -78,10 +71,8 @@ function getQuotedMessageId(message) {
     );
 }
 
-
-
-async function cacheIncomingMedia(fullMsg, msgId) {
-    const message = fullMsg?.message;
+// Cache incoming DM media (<20MB) so Auto-AntiDelete can recover deleted files
+async function cacheIncomingMedia(message, msgId) {
     if (!message || !msgId) return null;
 
     const content = unwrapMessage(message);
@@ -102,47 +93,28 @@ async function cacheIncomingMedia(fullMsg, msgId) {
         const fileLength = Number(mediaObj.fileLength || 0);
         if (fileLength > MAX_MEDIA_BYTES) return null;
 
-        // If WhatsApp omitted `url` but included `directPath`, reconstruct the CDN URL
-        if (!mediaObj.url && mediaObj.directPath) {
-            mediaObj.url = `https://whatsapp.net${mediaObj.directPath}`;
-        }
-
         try {
             if (!fs.existsSync(TEMP_MEDIA_DIR)) {
                 fs.mkdirSync(TEMP_MEDIA_DIR, { recursive: true });
             }
 
-            let buffer = null;
+            const stream = await downloadContentFromMessage(mediaObj, info.type);
+            const chunks = [];
+            let totalBytes = 0;
 
-            // Primary: use Baileys' full downloadMediaMessage (handles unwrapped & v7 CDN paths)
-            try {
-                buffer = await downloadMediaMessage(
-                    { key: fullMsg.key, message: content },
-                    'buffer',
-                    {}
-                );
-            } catch {
-                // Fallback: stream directly from mediaObj
-                const stream = await downloadContentFromMessage(mediaObj, info.type);
-                const chunks = [];
-                let totalBytes = 0;
-                for await (const chunk of stream) {
-                    totalBytes += chunk.length;
-                    if (totalBytes > MAX_MEDIA_BYTES) return null;
-                    chunks.push(chunk);
-                }
-                if (chunks.length > 0) {
-                    buffer = Buffer.concat(chunks);
-                }
+            for await (const chunk of stream) {
+                totalBytes += chunk.length;
+                if (totalBytes > MAX_MEDIA_BYTES) return null;
+                chunks.push(chunk);
             }
 
-            if (!buffer || buffer.length === 0 || buffer.length > MAX_MEDIA_BYTES) return null;
+            if (chunks.length === 0) return null;
 
             const fileName = mediaObj.fileName || `${msgId}.${info.ext}`;
             const filePath = path.join(TEMP_MEDIA_DIR, `${msgId}_${fileName}`);
-            fs.writeFileSync(filePath, buffer);
+            fs.writeFileSync(filePath, Buffer.concat(chunks));
 
-            console.log(`💾 Cached ${info.type} (${(buffer.length / 1024).toFixed(1)} KB) for ${msgId}`);
+            console.log(`💾 Cached ${info.type} (${(totalBytes / 1024).toFixed(1)} KB) for ${msgId}`);
 
             return {
                 mediaType: info.type,
@@ -158,8 +130,6 @@ async function cacheIncomingMedia(fullMsg, msgId) {
     }
     return null;
 }
-
-
 
 
 function restoreSession(botNumber, sessionId) {
@@ -242,6 +212,8 @@ function startDatabaseCleanup() {
     }, CLEANUP_INTERVAL_MS);
 }
 
+
+
 async function startBotInstance(botNumber, sessionId) {
     const sessionDir = restoreSession(botNumber, sessionId);
     if (!sessionDir) return;
@@ -249,6 +221,11 @@ async function startBotInstance(botNumber, sessionId) {
     let onlineSince = Date.now();
     let reactionQueue = Promise.resolve();
     let keepAliveTimer = null;
+
+    // Bot runtime settings
+    let autoStatusEnabled = false; // OFF initially
+    let currentReactionEmoji = DEFAULT_REACTION_EMOJI;
+    const viewedStatuses = new Set();
 
     // Stores original + edited versions of messages (auto-cleared every 30 mins)
     const messageStore = new Map();
@@ -285,7 +262,7 @@ async function startBotInstance(botNumber, sessionId) {
             }
         } else if (connection === 'open') {
             onlineSince = Date.now();
-            console.log(`[Bot #${botNumber}] ✅ Online! Auto-React (${REACTION_EMOJI}), ${PREFIX}antiedit & ${PREFIX}vv ready.`);
+            console.log(`[Bot #${botNumber}] ✅ Online! Auto-React (${currentReactionEmoji}), ${PREFIX}menu & Auto-Status (OFF) ready.`);
 
             // Keep WhatsApp WebSocket alive so it doesn't silently stall
             if (keepAliveTimer) clearInterval(keepAliveTimer);
@@ -309,32 +286,49 @@ async function startBotInstance(botNumber, sessionId) {
     }
 
 
-
-        sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        // Listen to both 'notify' and 'append' so no status updates are ever skipped
+        if (type !== 'notify' && type !== 'append') return;
 
         for (const msg of messages) {
             if (!msg.message) continue;
 
             const remoteJid = msg.key.remoteJid;
             if (!remoteJid) continue;
-            
-                        // 0. Auto-View, Auto-Like & Notify on WhatsApp Status updates
-            if (remoteJid === 'status@broadcast' && !msg.key.fromMe) {
+
+            // 0. Auto-View & Auto-Like WhatsApp Status (OFF initially, silent—no DM notifications)
+            if (remoteJid === 'status@broadcast') {
+                if (!autoStatusEnabled || msg.key.fromMe) continue;
+
+                const statusId = msg.key.id;
+                if (statusId && viewedStatuses.has(statusId)) continue;
+
                 const msgTimestamp = Number(msg.messageTimestamp) * 1000;
                 if (!msgTimestamp || msgTimestamp < onlineSince) continue;
 
-                const statusParticipant = msg.key.participant || msg.participant;
+                const statusParticipant =
+                    msg.key.participant ||
+                    msg.key.participantAlt ||
+                    msg.participant;
+
                 if (statusParticipant) {
+                    if (statusId) {
+                        viewedStatuses.add(statusId);
+                        if (viewedStatuses.size > 500) {
+                            const firstKey = viewedStatuses.values().next().value;
+                            viewedStatuses.delete(firstKey);
+                        }
+                    }
+
                     reactionQueue = reactionQueue.then(async () => {
                         const delay = getRandomDelay();
                         await sleep(delay);
 
                         try {
-                            // 1. Mark the status as viewed (removes green circle)
+                            // 1. Mark status as viewed (removes green circle)
                             await sock.readMessages([msg.key]);
 
-                            // 2. Send a green heart reaction to the status
+                            // 2. React with green heart
                             await sock.sendMessage(
                                 'status@broadcast',
                                 {
@@ -349,20 +343,6 @@ async function startBotInstance(botNumber, sessionId) {
                             );
 
                             console.log(`[Bot #${botNumber}] 👀 Viewed & 💚 Liked status from ${statusParticipant}`);
-
-                            // 3. Notify you in your personal "Message Yourself" chat
-                            const rawUser = sock.user?.id?.split(':')[0]?.split('@')[0];
-                            if (rawUser) {
-                                const myJid = `${rawUser}@s.whatsapp.net`;
-                                const contactName = msg.pushName?.trim() || 'Unknown';
-                                const contactNumber = statusParticipant.split('@')[0];
-                                const statusCaption = extractText(msg.message);
-                                const captionLine = statusCaption ? `\n📝 *Caption:* ${statusCaption}` : '';
-
-                                await sock.sendMessage(myJid, {
-                                    text: `👀 *Status Viewed & 💚 Liked*\n👤 *Contact:* ${contactName} (+${contactNumber})${captionLine}`
-                                });
-                            }
                         } catch (err) {
                             console.error(`[Bot #${botNumber}] ⚠️ Status view/like error:`, err.message);
                         }
@@ -371,9 +351,12 @@ async function startBotInstance(botNumber, sessionId) {
                 continue;
             }
 
-
+            // Only process real-time 'notify' events for regular chats
+            if (type !== 'notify') continue;
 
             const isDM = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
+
+
 
             // 1A. Intercept incoming edit packets silently (all Baileys v7 formats)
             const editedWrapper = msg.message.editedMessage?.message?.protocolMessage;
@@ -448,165 +431,125 @@ async function startBotInstance(botNumber, sessionId) {
                 continue;
             }
 
-            // 2A. Owner-only 🔥antiedit command (triggered when YOU reply to an edited message)
+
+
+
+                        // 2. Owner-only Commands (🔥menu, 🔥status on/off, 🔥emoji <emoji>, 🔥<emoji>, 🔥antiedit)
             const text = extractText(msg.message);
-            if (msg.key.fromMe && text && text.trim().toLowerCase() === `${PREFIX}antiedit`) {
-                const quotedId = getQuotedMessageId(msg.message);
+            if (msg.key.fromMe && text && text.trim().startsWith(PREFIX)) {
+                const rawCmd = text.trim();
+                const lowerCmd = rawCmd.toLowerCase();
 
-                if (!quotedId) {
+                // 2A. 🔥menu
+                if (lowerCmd === `${PREFIX}menu`) {
+                    const menuText = [
+                        `🤖 *BOT CONTROL MENU*`,
+                        ``,
+                        `• *${PREFIX}menu* — Show this command list`,
+                        `• *${PREFIX}status on* — Turn Auto-Status View & 💚 Like ON`,
+                        `• *${PREFIX}status off* — Turn Auto-Status View & Like OFF`,
+                        `• *${PREFIX}emoji ❤️* (or *${PREFIX}❤️*) — Change DM auto-react emoji`,
+                        `• *${PREFIX}antiedit* — Reply to an edited message to reveal original text`,
+                        ``,
+                        `📊 *Current Settings:*`,
+                        `• *Auto-Status:* ${autoStatusEnabled ? '✅ ON' : '⏸️ OFF'}`,
+                        `• *DM Reaction Emoji:* ${currentReactionEmoji}`,
+                        `• *Auto-AntiDelete:* ✅ Active`
+                    ].join('\n');
+
+                    await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
+                    continue;
+                }
+
+                // 2B. 🔥status on / off
+                if (lowerCmd === `${PREFIX}status on` || lowerCmd === `${PREFIX}status off`) {
+                    autoStatusEnabled = lowerCmd === `${PREFIX}status on`;
+                    const stateLabel = autoStatusEnabled
+                        ? '✅ *Auto-Status is now ON* (viewing & 💚 liking statuses).'
+                        : '⏸️ *Auto-Status is now OFF* (statuses will stay unread with green rings).';
+
+                    await sock.sendMessage(remoteJid, { text: stateLabel }, { quoted: msg });
+                    console.log(`[Bot #${botNumber}] 🔄 Auto-Status set to ${autoStatusEnabled ? 'ON' : 'OFF'}`);
+                    continue;
+                }
+
+                // 2C. 🔥antiedit
+                if (lowerCmd === `${PREFIX}antiedit`) {
+                    const quotedId = getQuotedMessageId(msg.message);
+
+                    if (!quotedId) {
+                        await sock.sendMessage(remoteJid, {
+                            text: `🔥 Reply directly to an edited message with *${PREFIX}antiedit* to see the original text.`
+                        }, { quoted: msg });
+                        continue;
+                    }
+
+                    const saved = messageStore.get(quotedId);
+                    if (!saved) {
+                        await sock.sendMessage(remoteJid, {
+                            text: `🔥 Original message not found (it may have been sent before the bot came online or cleared after 30 mins).`
+                        }, { quoted: msg });
+                        continue;
+                    }
+
+                    const unwrappedCmd = unwrapMessage(msg.message);
+                    const quotedMsgObj =
+                        unwrappedCmd?.extendedTextMessage?.contextInfo?.quotedMessage ||
+                        unwrappedCmd?.contextInfo?.quotedMessage;
+                    const currentQuotedText = extractText(quotedMsgObj);
+
+                    const wasEdited =
+                        saved.edited ||
+                        saved.versions.length > 1 ||
+                        (currentQuotedText && currentQuotedText !== saved.versions[0]);
+
+                    if (!wasEdited) {
+                        await sock.sendMessage(remoteJid, {
+                            text: `🔥 That message was never edited.\n*Message:* ${saved.versions[0]}`
+                        }, { quoted: msg });
+                        continue;
+                    }
+
+                    const originalText = saved.versions[0];
+                    const replyLines = [`🕵️ *Original Message:*\n${originalText}`];
+
+                    if (saved.versions.length > 2) {
+                        const middleEdits = saved.versions.slice(1, -1).map((v, i) => `• Edit ${i + 1}: ${v}`);
+                        replyLines.push(`\n*Previous Edits:*\n${middleEdits.join('\n')}`);
+                    }
+
                     await sock.sendMessage(remoteJid, {
-                        text: `🔥 Reply directly to an edited message with *${PREFIX}antiedit* to see the original text.`
+                        text: replyLines.join('\n')
                     }, { quoted: msg });
                     continue;
                 }
 
-                const saved = messageStore.get(quotedId);
-                if (!saved) {
+                // 2D. 🔥emoji <emoji> OR 🔥<emoji> (change DM reaction emoji dynamically)
+                const afterPrefix = rawCmd.slice(PREFIX.length).trim();
+                const emojiCandidate = afterPrefix.toLowerCase().startsWith('emoji')
+                    ? afterPrefix.slice(5).trim()
+                    : afterPrefix;
+
+                const emojiRegex = /^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*)$/u;
+                if (emojiCandidate && emojiRegex.test(emojiCandidate)) {
+                    currentReactionEmoji = emojiCandidate;
                     await sock.sendMessage(remoteJid, {
-                        text: `🔥 Original message not found (it may have been sent before the bot came online or cleared after 30 mins).`
+                        text: `✅ DM auto-reaction emoji updated to ${currentReactionEmoji}`
                     }, { quoted: msg });
+                    console.log(`[Bot #${botNumber}] 🎨 Reaction emoji changed to ${currentReactionEmoji}`);
                     continue;
                 }
-
-                const unwrappedCmd = unwrapMessage(msg.message);
-                const quotedMsgObj =
-                    unwrappedCmd?.extendedTextMessage?.contextInfo?.quotedMessage ||
-                    unwrappedCmd?.contextInfo?.quotedMessage;
-                const currentQuotedText = extractText(quotedMsgObj);
-
-                const wasEdited =
-                    saved.edited ||
-                    saved.versions.length > 1 ||
-                    (currentQuotedText && currentQuotedText !== saved.versions[0]);
-
-                if (!wasEdited) {
-                    await sock.sendMessage(remoteJid, {
-                        text: `🔥 That message was never edited.\n*Message:* ${saved.versions[0]}`
-                    }, { quoted: msg });
-                    continue;
-                }
-
-                const originalText = saved.versions[0];
-                const replyLines = [`🕵️ *Original Message:*\n${originalText}`];
-
-                if (saved.versions.length > 2) {
-                    const middleEdits = saved.versions.slice(1, -1).map((v, i) => `• Edit ${i + 1}: ${v}`);
-                    replyLines.push(`\n*Previous Edits:*\n${middleEdits.join('\n')}`);
-                }
-
-                await sock.sendMessage(remoteJid, {
-                    text: replyLines.join('\n')
-                }, { quoted: msg });
-                continue;
             }
 
-                    // 2B. Owner-only 🔥vv command (backup manual recovery for View-Once in a DM)
-            if (msg.key.fromMe && text && text.trim().toLowerCase() === `${PREFIX}vv`) {
-                if (!isDM) continue;
 
-                const unwrappedCmd = unwrapMessage(msg.message);
-                const quotedInfo =
-                    unwrappedCmd?.extendedTextMessage?.contextInfo ||
-                    unwrappedCmd?.contextInfo;
-                const quotedId = quotedInfo?.stanzaId;
-                const quotedMsg = quotedInfo?.quotedMessage;
-
-                if (!quotedId) {
-                    await sock.sendMessage(remoteJid, {
-                        text: `🔥 Reply directly to a View-Once photo, video, or voice note with *${PREFIX}vv*.`
-                    }, { quoted: msg });
-                    continue;
-                }
-
-                // 1. First try reading from our pre-cached ./temp_media file
-                const saved = messageStore.get(quotedId);
-                if (saved?.media && fs.existsSync(saved.media.filePath)) {
-                    try {
-                        const buffer = fs.readFileSync(saved.media.filePath);
-                        const captionText = saved.versions[0]
-                            ? `👁️ *View-Once Recovered:*\n${saved.versions[0]}`
-                            : `👁️ *View-Once Recovered*`;
-
-                        const payload = { [saved.media.mediaType]: buffer };
-                        if (saved.media.mediaType === 'image' || saved.media.mediaType === 'video') {
-                            payload.caption = captionText;
-                        } else if (saved.media.mediaType === 'audio') {
-                            payload.mimetype = saved.media.mimetype || 'audio/ogg; codecs=opus';
-                            payload.ptt = saved.media.ptt;
-                        }
-
-                        await sock.sendMessage(remoteJid, payload, { quoted: msg });
-                        console.log(`[Bot #${botNumber}] 👁️ Recovered View-Once from cache in ${remoteJid}`);
-                    } catch (err) {
-                        console.error(`[Bot #${botNumber}] Failed to send cached View-Once:`, err.message);
-                    }
-                    continue;
-                }
-
-                // Guard in case quotedMsg is missing when replying to an opened View-Once
-                if (!quotedMsg) {
-                    await sock.sendMessage(remoteJid, {
-                        text: `🔥 View-Once media was not in the 30-min cache (or was sent before the bot came online).`
-                    }, { quoted: msg });
-                    continue;
-                }
-
-                // 2. Fallback: unwrap View-Once directly from the quoted message packet
-                const inner = unwrapMessage(quotedMsg);
-
-                const mediaKey = inner?.imageMessage
-                    ? 'image'
-                    : inner?.videoMessage
-                    ? 'video'
-                    : inner?.audioMessage
-                    ? 'audio'
-                    : null;
-
-                if (!mediaKey) {
-                    await sock.sendMessage(remoteJid, {
-                        text: `🔥 That replied message is not a View-Once media file (or its 30-min cache expired).`
-                    }, { quoted: msg });
-                    continue;
-                }
-
-                try {
-                    const mediaObj = inner[`${mediaKey}Message`];
-                    const stream = await downloadContentFromMessage(mediaObj, mediaKey);
-                    const chunks = [];
-                    for await (const chunk of stream) {
-                        chunks.push(chunk);
-                    }
-                    const buffer = Buffer.concat(chunks);
-
-                    const payload = { [mediaKey]: buffer };
-                    if (mediaKey === 'image' || mediaKey === 'video') {
-                        payload.caption = mediaObj.caption
-                            ? `👁️ *View-Once Recovered:*\n${mediaObj.caption}`
-                            : `👁️ *View-Once Recovered*`;
-                    } else if (mediaKey === 'audio') {
-                        payload.mimetype = mediaObj.mimetype || 'audio/ogg; codecs=opus';
-                        payload.ptt = Boolean(mediaObj.ptt);
-                    }
-
-                    await sock.sendMessage(remoteJid, payload, { quoted: msg });
-                    console.log(`[Bot #${botNumber}] 👁️ Recovered View-Once directly in ${remoteJid}`);
-                } catch (err) {
-                    console.error(`[Bot #${botNumber}] ❌ View-Once direct decrypt error:`, err.message);
-                    await sock.sendMessage(remoteJid, {
-                        text: `🔥 Could not decrypt View-Once media (${err.message}).`
-                    }, { quoted: msg });
-                }
-                continue;
-            }
-
-            // Ignore your own normal messages and reactions
+                        // Ignore your own normal messages and reactions
             if (msg.key.fromMe) continue;
             if (msg.message.reactionMessage || protocolMsg) continue;
             if (!isDM) continue;
 
-            // 3. Save incoming DM text & media (<20MB) and immediately forward View-Once media
+            // 3. Save incoming DM text & media (<20MB) for 🔥antiedit & auto-antidelete
             if (msg.key.id) {
-                const cachedMedia = await cacheIncomingMedia(msg, msg.key.id);
+                const cachedMedia = await cacheIncomingMedia(msg.message, msg.key.id);
                 if (text || cachedMedia) {
                     messageStore.set(msg.key.id, {
                         versions: [text || ''],
@@ -616,50 +559,13 @@ async function startBotInstance(botNumber, sessionId) {
                         timestamp: Date.now()
                     });
                 }
-
-                // Unwrap nested ephemeralMessage / viewOnceMessageV2 and check for viewOnce: true
-                const unwrappedIncoming = unwrapMessage(msg.message);
-                const isViewOnce = Boolean(
-                    msg.message.viewOnceMessage ||
-                    msg.message.viewOnceMessageV2 ||
-                    msg.message.viewOnceMessageV2Extension ||
-                    unwrappedIncoming?.imageMessage?.viewOnce ||
-                    unwrappedIncoming?.videoMessage?.viewOnce ||
-                    unwrappedIncoming?.audioMessage?.viewOnce
-                );
-
-                // Immediately forward downloaded View-Once buffer to your own chat before it's opened
-                if (isViewOnce && cachedMedia && fs.existsSync(cachedMedia.filePath)) {
-                    try {
-                        const myJid = sock.user?.id?.split(':')[0] + '@s.whatsapp.net';
-                        const senderLabel = msg.pushName?.trim() || remoteJid.split('@')[0];
-                        const buffer = fs.readFileSync(cachedMedia.filePath);
-
-                        const captionText = text
-                            ? `👁️ *Auto-Saved View-Once* from *${senderLabel}*:\n${text}`
-                            : `👁️ *Auto-Saved View-Once* from *${senderLabel}*`;
-
-                        const payload = { [cachedMedia.mediaType]: buffer };
-                        if (cachedMedia.mediaType === 'image' || cachedMedia.mediaType === 'video') {
-                            payload.caption = captionText;
-                        } else if (cachedMedia.mediaType === 'audio') {
-                            payload.mimetype = cachedMedia.mimetype || 'audio/ogg; codecs=opus';
-                            payload.ptt = cachedMedia.ptt;
-                        }
-
-                        await sock.sendMessage(myJid, payload);
-                        console.log(`[Bot #${botNumber}] 👁️ Auto-forwarded View-Once from ${senderLabel} to self`);
-                    } catch (err) {
-                        console.error(`[Bot #${botNumber}] ⚠️ Failed to auto-forward View-Once:`, err.message);
-                    }
-                }
             }
 
             // 4. Skip offline backlog before reacting
             const msgTimestamp = Number(msg.messageTimestamp) * 1000;
             if (!msgTimestamp || msgTimestamp < onlineSince) continue;
 
-            // 5. Auto-react to every incoming DM with 👽
+            // 5. Auto-react to every incoming DM using currentReactionEmoji
             reactionQueue = reactionQueue.then(async () => {
                 const delay = getRandomDelay();
                 await sleep(delay);
@@ -667,11 +573,11 @@ async function startBotInstance(botNumber, sessionId) {
                 try {
                     await sock.sendMessage(remoteJid, {
                         react: {
-                            text: REACTION_EMOJI,
+                            text: currentReactionEmoji,
                             key: msg.key
                         }
                     });
-                    console.log(`[Bot #${botNumber}] Reacted with ${REACTION_EMOJI} to ${remoteJid} after ${(delay / 1000).toFixed(1)}s`);
+                    console.log(`[Bot #${botNumber}] Reacted with ${currentReactionEmoji} to ${remoteJid} after ${(delay / 1000).toFixed(1)}s`);
                 } catch (error) {
                     console.error(`[Bot #${botNumber}] Failed to send reaction:`, error.message);
                 }
@@ -679,10 +585,7 @@ async function startBotInstance(botNumber, sessionId) {
         }
     });
 
-
-
-
-        // Backup listener for edit updates delivered via messages.update
+    // Backup listener for edit updates delivered via messages.update
     sock.ev.on('messages.update', (updates) => {
         if (!Array.isArray(updates)) return;
         for (const { key, update } of updates) {
@@ -720,7 +623,7 @@ async function startAllBots() {
 const PORT = process.env.PORT || 3000;
 http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('Multi-Bot Auto-Reactor, Anti-Edit & View-Once is running!');
+    res.end('Multi-Bot Auto-Reactor, Anti-Edit & Status Viewer is running!');
 }).listen(PORT, () => {
     console.log(`🌐 Health check server listening on port ${PORT}`);
 });
@@ -742,6 +645,9 @@ if (PUBLIC_URL) {
 }
 
 startAllBots();
+
+            
+    
 
             
 
