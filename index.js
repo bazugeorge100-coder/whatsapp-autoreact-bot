@@ -20,6 +20,7 @@ const MAX_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 const BOT_OWNER_NAME = 'mr.hacker';
 const DEFAULT_REACTION_EMOJI = '💀';
 const DEFAULT_STATUS_EMOJI = '💚';
+const FRUSTRATE_REPLY = '👽👽👽👽👽👽👽👽👽👽';
 const PREFIX = '🔥';
 
 // Timing & 30-minute cleanup settings
@@ -33,7 +34,6 @@ const activeAccountJids = new Map(); // Tracks connected phone number per bot in
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const getRandomDelay = () => Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1)) + MIN_DELAY_MS;
 
-//part2
 
 // ==================== PART 2 OF 15 ====================
 function normalizeNumber(jid) {
@@ -83,8 +83,6 @@ function extractText(message) {
     );
 }
 
-
-//part3
 // ==================== PART 3 OF 15 ====================
 function getQuotedMessageId(message) {
     if (!message) return null;
@@ -125,8 +123,6 @@ function resolveTargetJids(msg, argText) {
     return Array.from(targets);
 }
 
-
-//part4
 // ==================== PART 4 OF 15 ====================
 async function cacheIncomingMedia(message, msgId, botTempDir) {
     if (!message || !msgId) return null;
@@ -187,17 +183,14 @@ async function cacheIncomingMedia(message, msgId, botTempDir) {
 
 
 
-//part 5
 // ==================== PART 5 OF 15 ====================
 function restoreSession(botNumber, sessionId) {
     const sessionDir = path.join(BASE_SESSION_DIR, `bot_${botNumber}`);
-
     if (!fs.existsSync(sessionDir)) {
         fs.mkdirSync(sessionDir, { recursive: true });
     }
 
     const credsPath = path.join(sessionDir, 'creds.json');
-
     if (!fs.existsSync(credsPath)) {
         try {
             const cleanBase64 = sessionId.includes(';;;') ? sessionId.split(';;;')[1] : sessionId;
@@ -210,7 +203,6 @@ function restoreSession(botNumber, sessionId) {
             return null;
         }
     }
-
     return sessionDir;
 }
 
@@ -221,7 +213,6 @@ function startDatabaseCleanup() {
         let clearedMessages = 0;
         let deletedDiskFiles = 0;
 
-        // 1. Clear RAM message store
         for (const store of allMessageStores) {
             for (const [msgId, data] of store.entries()) {
                 if (now - data.timestamp > CLEANUP_INTERVAL_MS) {
@@ -231,20 +222,14 @@ function startDatabaseCleanup() {
             }
         }
 
-        // 2. Delete old session pre-keys (keep creds.json)
         if (fs.existsSync(BASE_SESSION_DIR)) {
-            const botFolders = fs.readdirSync(BASE_SESSION_DIR);
-            for (const folder of botFolders) {
+            for (const folder of fs.readdirSync(BASE_SESSION_DIR)) {
                 const folderPath = path.join(BASE_SESSION_DIR, folder);
                 if (!fs.statSync(folderPath).isDirectory()) continue;
-
-                const files = fs.readdirSync(folderPath);
-                for (const file of files) {
+                for (const file of fs.readdirSync(folderPath)) {
                     if (file === 'creds.json') continue;
-
                     const filePath = path.join(folderPath, file);
-                    const stats = fs.statSync(filePath);
-                    if (now - stats.mtimeMs > CLEANUP_INTERVAL_MS) {
+                    if (now - fs.statSync(filePath).mtimeMs > CLEANUP_INTERVAL_MS) {
                         fs.unlinkSync(filePath);
                         deletedDiskFiles++;
                     }
@@ -252,13 +237,10 @@ function startDatabaseCleanup() {
             }
         }
 
-        // 3. Delete cached media files older than 30 minutes across all bot folders
         if (fs.existsSync(BASE_TEMP_MEDIA_DIR)) {
-            const entries = fs.readdirSync(BASE_TEMP_MEDIA_DIR);
-            for (const entry of entries) {
+            for (const entry of fs.readdirSync(BASE_TEMP_MEDIA_DIR)) {
                 const entryPath = path.join(BASE_TEMP_MEDIA_DIR, entry);
                 const stats = fs.statSync(entryPath);
-
                 if (stats.isDirectory()) {
                     for (const file of fs.readdirSync(entryPath)) {
                         const filePath = path.join(entryPath, file);
@@ -278,10 +260,8 @@ function startDatabaseCleanup() {
     }, CLEANUP_INTERVAL_MS);
 }
 
-
-//part6
-
-// ==================== PART 6 OF 15 ====================
+ 
+       // ==================== PART 6 OF 15 ====================
 async function startBotInstance(botNumber, sessionId) {
     const sessionDir = restoreSession(botNumber, sessionId);
     if (!sessionDir) return;
@@ -291,11 +271,13 @@ async function startBotInstance(botNumber, sessionId) {
     let reactionQueue = Promise.resolve();
     let keepAliveTimer = null;
     let myNumber = '';
+    let myLidNumber = '';
 
     // Strictly isolated per-session runtime settings
     const settings = {
         botActive: true,                  // Master power switch (ON initially)
-        ghostModeEnabled: false,          // Ghost mode (hides Online, typing/rec & blocks blue ticks)
+        groupActive: false,               // Silent in groups until owner sends 🔥group on
+        frustrateEnabled: false,          // OFF initially (replies 10x 👽 to every DM)
         recordingIndicatorEnabled: false, // OFF initially (10s "recording audio...")
         typingIndicatorEnabled: false,    // OFF initially (10s "typing...")
         autoStatusEnabled: false,         // OFF initially (auto-view & like status)
@@ -308,8 +290,6 @@ async function startBotInstance(botNumber, sessionId) {
     const botStartTime = Date.now();
     const viewedStatuses = new Set();
     const sentBotMessageIds = new Set(); // Prevents bot-to-bot / echo loops
-
-    // Stores original + edited versions of messages (auto-cleared every 30 mins)
     const messageStore = new Map();
     allMessageStores.push(messageStore);
 
@@ -326,24 +306,6 @@ async function startBotInstance(botNumber, sessionId) {
         syncFullHistory: false
     });
 
-    // Ghost Mode Interceptors: block 'available', 'composing', 'recording' & read receipts (blue ticks)
-    const rawSendPresenceUpdate = sock.sendPresenceUpdate.bind(sock);
-    sock.sendPresenceUpdate = async (type, toJid) => {
-        if (settings.ghostModeEnabled && type !== 'unavailable') {
-            return;
-        }
-        return rawSendPresenceUpdate(type, toJid);
-    };
-
-    const rawReadMessages = sock.readMessages.bind(sock);
-    sock.readMessages = async (keys) => {
-        if (settings.ghostModeEnabled) {
-            return;
-        }
-        return rawReadMessages(keys);
-    };
-
-    // Helper to send a message, track its ID, and force offline presence if Ghost Mode is ON
     async function safeSendMessage(jid, content, options) {
         const sent = await sock.sendMessage(jid, content, options);
         if (sent?.key?.id) {
@@ -353,15 +315,19 @@ async function startBotInstance(botNumber, sessionId) {
                 sentBotMessageIds.delete(oldest);
             }
         }
-        if (settings.ghostModeEnabled) {
-            await rawSendPresenceUpdate('unavailable').catch(() => {});
-        }
         return sent;
     }
 
+    function isSelfGroupAdmin(groupMetadata) {
+        return groupMetadata.participants.some((p) => {
+            const pNum = normalizeNumber(p.id);
+            const matchesMe = (myNumber && pNum === myNumber) || (myLidNumber && pNum === myLidNumber);
+            return matchesMe && Boolean(p.admin);
+        });
+    }
 
-    //part 7
-// ==================== PART 7 OF 15 ====================
+
+    // ==================== PART 7 OF 15 ====================
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('connection.update', (update) => {
@@ -382,8 +348,8 @@ async function startBotInstance(botNumber, sessionId) {
         } else if (connection === 'open') {
             onlineSince = Date.now();
             myNumber = normalizeNumber(sock.user?.id);
+            myLidNumber = normalizeNumber(sock.user?.lid);
 
-            // Warn if two SESSION_ID variables point to the exact same WhatsApp number
             for (const [otherBot, otherNum] of activeAccountJids.entries()) {
                 if (otherBot !== botNumber && otherNum && otherNum === myNumber) {
                     console.error(`[Bot #${botNumber}] ⚠️ WARNING: Account ${myNumber} is already running on Bot #${otherBot}! Check your SESSION_ID_${botNumber} in .env.`);
@@ -391,21 +357,15 @@ async function startBotInstance(botNumber, sessionId) {
             }
             activeAccountJids.set(botNumber, myNumber);
 
-            if (settings.ghostModeEnabled) {
-                rawSendPresenceUpdate('unavailable').catch(() => {});
-            }
+            console.log(`[Bot #${botNumber}] ✅ Online (${myNumber})! Owner: ${BOT_OWNER_NAME} | Groups: SILENT | Auto-React: OFF`);
 
-            console.log(`[Bot #${botNumber}] ✅ Online (${myNumber})! Owner: ${BOT_OWNER_NAME} | Auto-React: OFF (${settings.currentReactionEmoji}) | ${PREFIX}menu ready.`);
-
-            // Keep WhatsApp WebSocket alive so it doesn't silently stall
             if (keepAliveTimer) clearInterval(keepAliveTimer);
             keepAliveTimer = setInterval(() => {
-                rawSendPresenceUpdate('unavailable').catch(() => {});
+                sock.sendPresenceUpdate('unavailable').catch(() => {});
             }, 15 * 60 * 1000);
         }
     });
 
-    // Silently record edits in memory so you can reveal them on demand
     function recordEdit(msgId, editedProtoMsg) {
         const saved = messageStore.get(msgId);
         if (!saved) return;
@@ -418,14 +378,7 @@ async function startBotInstance(botNumber, sessionId) {
         console.log(`[Bot #${botNumber}] 🕵️ Logged edit for message ${msgId}`);
     }
 
-
-
-
-    //part8
-    
-    // ==================== PART 8 OF 15 ====================
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        // Listen to both 'notify' and 'append' so no status updates are ever skipped
         if (type !== 'notify' && type !== 'append') return;
 
         for (const msg of messages) {
@@ -433,33 +386,35 @@ async function startBotInstance(botNumber, sessionId) {
 
             const remoteJid = msg.key.remoteJid;
             if (!remoteJid) continue;
-
-            // Skip messages sent directly by this bot instance to avoid self-echo loops
             if (msg.key.id && sentBotMessageIds.has(msg.key.id)) continue;
 
-            // Strict session ownership check: must be fromMe AND match this session's own number
             const rawSenderJid = msg.key.fromMe
                 ? (sock.user?.id || '')
                 : (msg.key.participant || msg.key.participantAlt || msg.participant || remoteJid);
             const senderNumber = normalizeNumber(rawSenderJid);
-            const isOwnMessage = Boolean(msg.key.fromMe && (!myNumber || senderNumber === myNumber));
+            const isOwnMessage = Boolean(
+                msg.key.fromMe &&
+                ((!myNumber && !myLidNumber) || senderNumber === myNumber || senderNumber === myLidNumber)
+            );
 
-            // Master silence gate: if botActive is false, do nothing except listen for owner wake-up command
             if (!settings.botActive && !isOwnMessage) continue;
 
-            // 0. Auto-View & Auto-Like WhatsApp Status (OFF initially, silent—no DM notifications)
+
+      // ==================== PART 8 OF 15 ====================
+            // 0. Fixed Auto-View & Auto-Like WhatsApp Status (OFF initially)
             if (remoteJid === 'status@broadcast') {
                 if (!settings.botActive || !settings.autoStatusEnabled || isOwnMessage) continue;
 
                 const statusId = msg.key.id;
                 if (statusId && viewedStatuses.has(statusId)) continue;
 
+                // Allow statuses posted shortly before reconnect (5 min grace) so none are skipped
                 const msgTimestamp = Number(msg.messageTimestamp) * 1000;
-                if (!msgTimestamp || msgTimestamp < onlineSince) continue;
+                if (msgTimestamp && msgTimestamp < onlineSince - 5 * 60 * 1000) continue;
 
                 const statusParticipant =
-                    msg.key.participant ||
                     msg.key.participantAlt ||
+                    msg.key.participant ||
                     msg.participant;
 
                 if (statusParticipant) {
@@ -471,15 +426,21 @@ async function startBotInstance(botNumber, sessionId) {
                         }
                     }
 
+                    const statusRecipients = Array.from(
+                        new Set([
+                            statusParticipant,
+                            msg.key.participant,
+                            msg.key.participantAlt,
+                            sock.user?.id
+                        ].filter(Boolean))
+                    );
+
                     reactionQueue = reactionQueue.then(async () => {
                         const delay = getRandomDelay();
                         await sleep(delay);
 
                         try {
-                            // 1. Mark status as viewed (automatically skipped if Ghost Mode is ON)
                             await sock.readMessages([msg.key]);
-
-                            // 2. React with settings.currentStatusEmoji
                             await sock.sendMessage(
                                 'status@broadcast',
                                 {
@@ -489,15 +450,10 @@ async function startBotInstance(botNumber, sessionId) {
                                     }
                                 },
                                 {
-                                    statusJidList: [statusParticipant]
+                                    statusJidList: statusRecipients
                                 }
                             );
-
-                            if (settings.ghostModeEnabled) {
-                                await rawSendPresenceUpdate('unavailable').catch(() => {});
-                            }
-
-                            console.log(`[Bot #${botNumber}] 👀 Processed & ${settings.currentStatusEmoji} Liked status from ${statusParticipant}`);
+                            console.log(`[Bot #${botNumber}] 👀 Viewed & ${settings.currentStatusEmoji} Liked status from ${statusParticipant}`);
                         } catch (err) {
                             console.error(`[Bot #${botNumber}] ⚠️ Status view/like error:`, err.message);
                         }
@@ -506,17 +462,16 @@ async function startBotInstance(botNumber, sessionId) {
                 continue;
             }
 
-            // Only process real-time 'notify' events for regular chats
             if (type !== 'notify') continue;
 
             const isDM = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
             const isGroup = remoteJid.endsWith('@g.us');
 
+            // Group Silence Gate: stay completely silent in groups unless owner is activating 🔥group on
+            if (isGroup && !settings.groupActive && !isOwnMessage) continue;
 
-
-            //part 9
-
-            // ==================== PART 9 OF 15 ====================
+      
+// ==================== PART 9 OF 15 ====================
             // 1A. Intercept incoming edit packets silently (all Baileys v7 formats)
             const editedWrapper = msg.message.editedMessage?.message?.protocolMessage;
             const protocolMsg = msg.message.protocolMessage || editedWrapper;
@@ -526,13 +481,13 @@ async function startBotInstance(botNumber, sessionId) {
                 protocolMsg.key?.id;
 
             if (isEditPacket) {
-                if (settings.botActive) {
+                if (settings.botActive && (!isGroup || settings.groupActive)) {
                     recordEdit(protocolMsg.key.id, protocolMsg.editedMessage);
                 }
                 continue;
             }
 
-            // 1B. Auto-recover deleted text & media with "Deleted by:" name
+            // 1B. Auto-recover deleted text & media with clean modern formatting
             const isDeletePacket =
                 protocolMsg &&
                 (protocolMsg.type === 0 || protocolMsg.type === 'REVOKE') &&
@@ -540,6 +495,7 @@ async function startBotInstance(botNumber, sessionId) {
 
             if (isDeletePacket) {
                 if (!settings.botActive || !settings.autoDeleteEnabled) continue;
+                if (isGroup && !settings.groupActive) continue;
 
                 const deletedId = protocolMsg.key.id;
                 const saved = messageStore.get(deletedId);
@@ -550,14 +506,14 @@ async function startBotInstance(botNumber, sessionId) {
 
                     const finalDeletedText = saved.versions[saved.versions.length - 1];
                     const wasEdited = saved.edited || saved.versions.length > 1;
-                    const editNote = wasEdited && saved.versions[0] ? `\n_(Originally: ${saved.versions[0]})_` : '';
-                    const deletedByLine = `\n_Deleted by: ${senderLabel}_`;
+                    const editNote = wasEdited && saved.versions[0] ? `\n_Original:_ ${saved.versions[0]}` : '';
+                    const deletedByLine = `\n_Deleted by:_ *${senderLabel}*`;
 
                     try {
                         if (saved.media && fs.existsSync(saved.media.filePath)) {
                             const buffer = fs.readFileSync(saved.media.filePath);
                             const captionText = finalDeletedText
-                                ? `🗑️ *Deleted Media:*\n${finalDeletedText}${editNote}${deletedByLine}`
+                                ? `🗑️ *Deleted Media*\n${finalDeletedText}${editNote}${deletedByLine}`
                                 : `🗑️ *Deleted Media*${deletedByLine}`;
 
                             const payload = { [saved.media.mediaType]: buffer };
@@ -574,19 +530,18 @@ async function startBotInstance(botNumber, sessionId) {
 
                             await safeSendMessage(remoteJid, payload);
 
-                            // Audio & stickers don't support captions, so send a quick follow-up tag
                             if (saved.media.mediaType === 'audio' || saved.media.mediaType === 'sticker') {
-                                const mediaLabel = saved.media.mediaType === 'audio' ? 'voice note / audio' : 'sticker';
+                                const mediaLabel = saved.media.mediaType === 'audio' ? 'Voice Note / Audio' : 'Sticker';
                                 await safeSendMessage(remoteJid, {
-                                    text: `🗑️ _Deleted ${mediaLabel} — Deleted by: ${senderLabel}_`
+                                    text: `🗑️ *Deleted ${mediaLabel}* — _by ${senderLabel}_`
                                 });
                             }
                         } else if (finalDeletedText) {
                             await safeSendMessage(remoteJid, {
-                                text: `🗑️ *Deleted Message:*\n${finalDeletedText}${editNote}${deletedByLine}`
+                                text: `🗑️ *Deleted Message*\n${finalDeletedText}${editNote}${deletedByLine}`
                             });
                         }
-                        console.log(`[Bot #${botNumber}] 🗑️ Auto-recovered deleted item in ${remoteJid} (by ${senderLabel})`);
+                        console.log(`[Bot #${botNumber}] 🗑️ Recovered deleted item in ${remoteJid} (by ${senderLabel})`);
                     } catch (err) {
                         console.error(`[Bot #${botNumber}] Failed to recover deleted item:`, err.message);
                     }
@@ -595,66 +550,65 @@ async function startBotInstance(botNumber, sessionId) {
             }
 
 
-           // ==================== PART 10 OF 15 ====================
+    // ==================== PART 10 OF 15 ====================
             const text = extractText(msg.message);
 
-            // Check if the incoming sender is another active bot session on this server
             const isOtherActiveBot =
                 !isOwnMessage &&
                 senderNumber &&
                 Array.from(activeAccountJids.values()).includes(senderNumber);
 
-            // Public Command: 🔥menu (grouped into clean categories; skips double-reply between active bots)
+            // Public Command: 🔥menu (respects groupActive when inside a group)
             if (text && (settings.botActive || isOwnMessage) && !isOtherActiveBot) {
                 const normalizedMenuCheck = text.trim().replace(/\s+/g, '').toLowerCase();
                 if (normalizedMenuCheck === `${PREFIX}menu`) {
+                    if (isGroup && !settings.groupActive && !isOwnMessage) continue;
+
                     const menuText = [
-                        `🤖 *BOT CONTROL MENU*`,
-                        `👑 *Owner:* ${BOT_OWNER_NAME}`,
+                        `╭──〔 🤖 *COMMAND MENU* 〕──`,
+                        `│ 👑 *Owner:* ${BOT_OWNER_NAME}`,
+                        `│ 🔑 *Prefix:* ${PREFIX}`,
+                        `╰────────────────────`,
                         ``,
-                        `🌐 *Public Commands:*`,
-                        `• *${PREFIX}menu* — Show this command list`,
+                        `🌐 *PUBLIC*`,
+                        `• *${PREFIX}menu* — Display command list`,
                         ``,
-                        `📊 *Bot Info & Status:*`,
-                        `• *${PREFIX}status* — Show full live bot status card`,
-                        `• *${PREFIX}uptime* — Show bot running time`,
-                        `• *${PREFIX}speed* / *${PREFIX}ping* — Check bot response speed`,
-                        `• *${PREFIX}owner* — Show bot owner info`,
-                        `• *${PREFIX}wake* — Ping Render server URL to keep awake`,
-                        `• *${PREFIX}clear* — Wipe RAM message cache & temp media`,
+                        `📊 *BOT STATUS*`,
+                        `• *${PREFIX}status* — Live system overview`,
+                        `• *${PREFIX}uptime* — Bot running duration`,
+                        `• *${PREFIX}speed* / *${PREFIX}ping* — Response latency`,
+                        `• *${PREFIX}owner* — Bot creator info`,
+                        `• *${PREFIX}wake* — Keep server awake`,
+                        `• *${PREFIX}clear* — Wipe RAM & temp cache`,
                         ``,
-                        `👥 *Group Admin Commands:*`,
-                        `• *${PREFIX}add <number>* — Add member(s) to group`,
-                        `• *${PREFIX}kick* — Remove member (reply, @mention, or number)`,
-                        `• *${PREFIX}promote* — Make member a group admin`,
-                        `• *${PREFIX}demote* — Remove admin role from member`,
-                        `• *${PREFIX}close* — Lock group (only admins can send)`,
-                        `• *${PREFIX}open* — Unlock group (everyone can send)`,
-                        `• *${PREFIX}tagall* / *${PREFIX}hidetag <msg>* — Mention all members`,
+                        `👥 *GROUP CONTROLS*`,
+                        `• *${PREFIX}group on / off* — Enable or mute bot in groups`,
+                        `• *${PREFIX}add <number>* — Add member (auto-invites if blocked)`,
+                        `• *${PREFIX}kick* — Remove member`,
+                        `• *${PREFIX}promote* — Grant admin role`,
+                        `• *${PREFIX}demote* — Revoke admin role`,
+                        `• *${PREFIX}close* / *${PREFIX}open* — Lock or unlock group chat`,
+                        `• *${PREFIX}tagall* / *${PREFIX}hidetag* — Mention all members`,
                         ``,
-                        `🔐 *Privacy & Automation:*`,
-                        `• *${PREFIX}bot on / off* — Wake up or silence the bot`,
-                        `• *${PREFIX}ghost on / off* — Ghost mode (hide Online & blue ticks)`,
-                        `• *${PREFIX}rec on / off* — Toggle 10s "recording audio..." on DMs`,
-                        `• *${PREFIX}typing on / off* — Toggle 10s "typing..." on DMs`,
-                        `• *${PREFIX}status on / off* — Toggle Auto-Status View & Like`,
-                        `• *${PREFIX}statusemoji ❤️* — Change status reaction emoji`,
-                        `• *${PREFIX}react on / off* — Toggle DM auto-reactions`,
-                        `• *${PREFIX}emoji 💀* (or *${PREFIX}💀*) — Change DM reaction emoji`,
-                        `• *${PREFIX}antidelete on / off* — Toggle deleted message recovery`,
-                        `• *${PREFIX}antiedit* — Reply to edited message to reveal original`,
-                        `• *${PREFIX}save* — Reply to status photo/video to save it`,
-                        `• *${PREFIX}pp* (or *${PREFIX}getpp*) — Download profile picture`,
-                        `• *${PREFIX}hack* — Animated prank terminal`,
+                        `⚡ *AUTOMATION & PRIVACY*`,
+                        `• *${PREFIX}bot on / off* — Master power switch`,
+                        `• *${PREFIX}frustrate on / off* — Reply 10x 👽 to every DM`,
+                        `• *${PREFIX}rec on / off* — 10s recording indicator`,
+                        `• *${PREFIX}typing on / off* — 10s typing indicator`,
+                        `• *${PREFIX}status on / off* — Auto-view & like statuses`,
+                        `• *${PREFIX}statusemoji ❤️* — Set status emoji`,
+                        `• *${PREFIX}react on / off* — DM auto-reactions`,
+                        `• *${PREFIX}emoji 💀* — Set DM reaction emoji`,
+                        `• *${PREFIX}antidelete on / off* — Recover deleted messages`,
+                        `• *${PREFIX}antiedit* — Reveal original edited text`,
+                        `• *${PREFIX}save* — Save replied status media`,
+                        `• *${PREFIX}pp* — Download profile photo`,
+                        `• *${PREFIX}hack* — Terminal prank animation`,
                         ``,
-                        `📡 *Live Status (Bot #${botNumber}):*`,
-                        `• *Bot Power:* ${settings.botActive ? '✅ ACTIVE' : '🔇 SILENT'}`,
-                        `• *Ghost Mode:* ${settings.ghostModeEnabled ? '👻 ON' : '⏸️ OFF'}`,
-                        `• *10s Recording:* ${settings.recordingIndicatorEnabled ? '🎙️ ON' : '⏸️ OFF'}`,
-                        `• *10s Typing:* ${settings.typingIndicatorEnabled ? '⌨️ ON' : '⏸️ OFF'}`,
-                        `• *Auto-Status:* ${settings.autoStatusEnabled ? '✅ ON' : '⏸️ OFF'} (${settings.currentStatusEmoji})`,
-                        `• *DM Auto-React:* ${settings.autoReactEnabled ? '✅ ON' : '⏸️ OFF'} (${settings.currentReactionEmoji})`,
-                        `• *Auto-AntiDelete:* ${settings.autoDeleteEnabled ? '✅ ON' : '⏸️ OFF'}`
+                        `📡 *LIVE STATE*`,
+                        `• *Power:* ${settings.botActive ? '🟢 ON' : '🔴 OFF'}  |  *Groups:* ${settings.groupActive ? '🟢 ON' : '🔴 OFF'}`,
+                        `• *Frustrate:* ${settings.frustrateEnabled ? '🟢 ON' : '⚪ OFF'}  |  *Auto-React:* ${settings.autoReactEnabled ? `🟢 ON (${settings.currentReactionEmoji})` : '⚪ OFF'}`,
+                        `• *Auto-Status:* ${settings.autoStatusEnabled ? `🟢 ON (${settings.currentStatusEmoji})` : '⚪ OFF'}  |  *Anti-Delete:* ${settings.autoDeleteEnabled ? '🟢 ON' : '⚪ OFF'}`
                     ].join('\n');
 
                     await safeSendMessage(remoteJid, { text: menuText }, { quoted: msg });
@@ -662,94 +616,101 @@ async function startBotInstance(botNumber, sessionId) {
                 }
             }
 
-            // 2. Owner-only Commands (strictly tied to isOwnMessage for this session)
+            // 2. Owner-only Commands
             if (isOwnMessage && text && text.trim().startsWith(PREFIX)) {
                 const rawCmd = text.trim();
                 const lowerCmd = rawCmd.toLowerCase();
                 const emojiRegex = /^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*)$/u;
 
-                // 20. Master Switch: 🔥bot off / 🔥bot on (total silence)
+                // Master Switch: 🔥bot off / 🔥bot on
                 if (lowerCmd === `${PREFIX}bot off` || lowerCmd === `${PREFIX}bot on`) {
                     settings.botActive = lowerCmd === `${PREFIX}bot on`;
                     await safeSendMessage(remoteJid, {
                         text: settings.botActive
-                            ? `✅ *Bot #${botNumber} is now AWAKE* — all active features resumed.`
-                            : `🔇 *Bot #${botNumber} is now COMPLETELY SILENT* — doing nothing until you type *${PREFIX}bot on*.`
+                            ? `🟢 *System Online* — All active features resumed.`
+                            : `🔇 *System Silenced* — Bot paused until *${PREFIX}bot on*.`
                     }, { quoted: msg });
-                    console.log(`[Bot #${botNumber}] 🔌 Master switch set to ${settings.botActive ? 'ON' : 'OFF (SILENT)'}`);
+                    continue;
+                }
+
+                // Group Activation Switch: 🔥group on / 🔥group off
+                if (lowerCmd === `${PREFIX}group on` || lowerCmd === `${PREFIX}group off`) {
+                    settings.groupActive = lowerCmd === `${PREFIX}group on`;
+                    await safeSendMessage(remoteJid, {
+                        text: settings.groupActive
+                            ? `👥 *Group Mode Enabled* — Bot is now active in groups.`
+                            : `🤫 *Group Mode Muted* — Bot is now silent in all groups.`
+                    }, { quoted: msg });
                     continue;
                 }
 
 
-
-// ==================== PART 11 OF 15 ====================
-                // 2A-1. 🔥status (Full Bot Status Card — distinct from 🔥status on/off)
+           // ==================== PART 11 OF 15 ====================
+                // 🔥status (Full Modern Bot Status Card)
                 if (lowerCmd === `${PREFIX}status` || lowerCmd === `${PREFIX}botstatus` || lowerCmd === `${PREFIX}alive`) {
                     const start = Date.now();
-                    const sentMsg = await safeSendMessage(remoteJid, { text: '📊 Checking bot status...' }, { quoted: msg });
+                    const sentMsg = await safeSendMessage(remoteJid, { text: '📊 _Fetching system status..._' }, { quoted: msg });
                     const latency = Date.now() - start;
                     const uptimeStr = formatUptime(Date.now() - botStartTime);
 
                     const statusCard = [
-                        `🤖 *BOT LIVE STATUS (Bot #${botNumber})*`,
+                        `╭──〔 🤖 *SYSTEM STATUS* 〕──`,
+                        `│ 👑 *Owner:* ${BOT_OWNER_NAME}`,
+                        `│ 🔑 *Prefix:* ${PREFIX}`,
+                        `│ ⚡ *Speed:* ${latency}ms`,
+                        `│ ⏱️ *Uptime:* ${uptimeStr}`,
+                        `│ 📱 *Account:* +${myNumber || 'Connected'}`,
+                        `╰────────────────────`,
                         ``,
-                        `👑 *Owner:* ${BOT_OWNER_NAME}`,
-                        `🔑 *Prefix:* ${PREFIX}`,
-                        `⚡ *Speed:* ${latency}ms`,
-                        `⏱️ *Uptime:* ${uptimeStr}`,
-                        `📱 *Number:* +${myNumber || 'Connected'}`,
-                        ``,
-                        `⚙️ *Active Settings:*`,
-                        `• *Power:* ${settings.botActive ? '✅ ACTIVE' : '🔇 SILENT'}`,
-                        `• *Ghost Mode:* ${settings.ghostModeEnabled ? '👻 ON' : '⏸️ OFF'}`,
-                        `• *DM Auto-React:* ${settings.autoReactEnabled ? '✅ ON' : '⏸️ OFF'} (${settings.currentReactionEmoji})`,
-                        `• *Auto-Status:* ${settings.autoStatusEnabled ? '✅ ON' : '⏸️ OFF'} (${settings.currentStatusEmoji})`,
-                        `• *Auto-AntiDelete:* ${settings.autoDeleteEnabled ? '✅ ON' : '⏸️ OFF'}`,
-                        `• *10s Recording:* ${settings.recordingIndicatorEnabled ? '🎙️ ON' : '⏸️ OFF'}`,
-                        `• *10s Typing:* ${settings.typingIndicatorEnabled ? '⌨️ ON' : '⏸️ OFF'}`
+                        `⚙️ *MODULES*`,
+                        `• *Bot Power:* ${settings.botActive ? '🟢 Active' : '🔴 Silent'}`,
+                        `• *Group Mode:* ${settings.groupActive ? '🟢 Active' : '🔴 Silent'}`,
+                        `• *Frustrate DM:* ${settings.frustrateEnabled ? '🟢 ON (10x 👽)' : '⚪ OFF'}`,
+                        `• *DM Auto-React:* ${settings.autoReactEnabled ? `🟢 ON (${settings.currentReactionEmoji})` : '⚪ OFF'}`,
+                        `• *Auto-Status:* ${settings.autoStatusEnabled ? `🟢 ON (${settings.currentStatusEmoji})` : '⚪ OFF'}`,
+                        `• *Auto-AntiDelete:* ${settings.autoDeleteEnabled ? '🟢 ON' : '⚪ OFF'}`,
+                        `• *10s Recording:* ${settings.recordingIndicatorEnabled ? '🟢 ON' : '⚪ OFF'}`,
+                        `• *10s Typing:* ${settings.typingIndicatorEnabled ? '🟢 ON' : '⚪ OFF'}`
                     ].join('\n');
 
                     await safeSendMessage(remoteJid, { text: statusCard, edit: sentMsg.key });
                     continue;
                 }
 
-                // 2A-2. 🔥uptime (Running Time)
+                // 🔥uptime (Running Duration)
                 if (lowerCmd === `${PREFIX}uptime`) {
                     const uptimeStr = formatUptime(Date.now() - botStartTime);
                     await safeSendMessage(remoteJid, {
-                        text: `⏱️ *Bot #${botNumber} Uptime:* ${uptimeStr}`
+                        text: `⏱️ *Uptime:* ${uptimeStr}`
                     }, { quoted: msg });
                     continue;
                 }
 
-                // 2A-3. 🔥speed & 🔥ping (Response Latency & Uptime)
+                // 🔥speed & 🔥ping (Latency Check)
                 if (lowerCmd === `${PREFIX}speed` || lowerCmd === `${PREFIX}ping`) {
                     const start = Date.now();
-                    const sentMsg = await safeSendMessage(remoteJid, { text: '⚡ Measuring speed...' }, { quoted: msg });
+                    const sentMsg = await safeSendMessage(remoteJid, { text: '⚡ _Testing latency..._' }, { quoted: msg });
                     const latency = Date.now() - start;
                     const uptimeStr = formatUptime(Date.now() - botStartTime);
 
                     await safeSendMessage(remoteJid, {
-                        text: `⚡ *Bot #${botNumber} Speed:* ${latency}ms\n⏱️ *Uptime:* ${uptimeStr}`,
+                        text: `⚡ *Speed:* ${latency}ms\n⏱️ *Uptime:* ${uptimeStr}`,
                         edit: sentMsg.key
                     });
                     continue;
                 }
 
-                // 2A-4. 🔥owner (Bot Owner Info)
+                // 🔥owner (Creator Info)
                 if (lowerCmd === `${PREFIX}owner`) {
                     await safeSendMessage(remoteJid, {
-                        text: `👑 *Bot Owner:* ${BOT_OWNER_NAME}\n🤖 *Session:* Bot #${botNumber} (+${myNumber || 'Connected'})`
+                        text: `👑 *Owner:* ${BOT_OWNER_NAME}\n📱 *Account:* +${myNumber || 'Connected'}`
                     }, { quoted: msg });
                     continue;
                 }
 
 
-                
-            
-
 // ==================== PART 12 OF 15 ====================
-                // 2B-1. 🔥add, 🔥kick, 🔥promote, 🔥demote (Group Admin Member Actions)
+                // 🔥add, 🔥kick, 🔥promote, 🔥demote (Fixed LID Admin Check + Auto-Invite on 403)
                 if (
                     lowerCmd === `${PREFIX}add` || lowerCmd.startsWith(`${PREFIX}add `) ||
                     lowerCmd === `${PREFIX}kick` || lowerCmd.startsWith(`${PREFIX}kick `) ||
@@ -758,7 +719,7 @@ async function startBotInstance(botNumber, sessionId) {
                 ) {
                     if (!isGroup) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 Group admin commands can only be used inside a WhatsApp group.`
+                            text: `⚠️ Group commands only work inside a WhatsApp group.`
                         }, { quoted: msg });
                         continue;
                     }
@@ -770,66 +731,91 @@ async function startBotInstance(botNumber, sessionId) {
 
                     if (targetJids.length === 0) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 Reply to a user's message, *@mention* them, or provide a phone number (e.g., *${PREFIX}${actionWord} 2547XXXXXXXX*).`
+                            text: `💡 Reply to a message, *@mention* a user, or type a number (e.g. *${PREFIX}${actionWord} 2547XXXXXXXX*).`
                         }, { quoted: msg });
                         continue;
                     }
 
                     try {
                         const groupMetadata = await sock.groupMetadata(remoteJid);
-                        const botParticipant = groupMetadata.participants.find(
-                            (p) => normalizeNumber(p.id) === myNumber
-                        );
-                        const isBotAdmin = Boolean(botParticipant?.admin);
-
-                        if (!isBotAdmin) {
+                        if (!isSelfGroupAdmin(groupMetadata)) {
                             await safeSendMessage(remoteJid, {
-                                text: `⚠️ You must be a *Group Admin* to use *${PREFIX}${actionWord}*.`
+                                text: `⚠️ You must be a *Group Admin* to run *${PREFIX}${actionWord}*.`
                             }, { quoted: msg });
                             continue;
                         }
 
                         const baileyAction = actionWord === 'kick' ? 'remove' : actionWord;
-                        await sock.groupParticipantsUpdate(remoteJid, targetJids, baileyAction);
 
-                        const labels = {
-                            add: '✅ *Added to group:*',
-                            kick: '👢 *Removed from group:*',
-                            promote: '⭐ *Promoted to Admin:*',
-                            demote: '⬇️ *Demoted from Admin:*'
-                        };
-                        const taggedList = targetJids.map((j) => `@${j.split('@')[0]}`).join(', ');
+                        if (actionWord === 'add') {
+                            const results = await sock.groupParticipantsUpdate(remoteJid, targetJids, 'add');
+                            const added = [];
+                            const invited = [];
 
-                        await safeSendMessage(remoteJid, {
-                            text: `${labels[actionWord]} ${taggedList}`,
-                            mentions: targetJids
-                        }, { quoted: msg });
-                        console.log(`[Bot #${botNumber}] 👥 Group ${actionWord} executed on ${targetJids.join(', ')}`);
+                            for (const res of results) {
+                                const status = String(res.status || '');
+                                if (status === '200') {
+                                    added.push(res.jid);
+                                } else if (status === '403' || status === '408') {
+                                    try {
+                                        const code = await sock.groupInviteCode(remoteJid);
+                                        const inviteUrl = `https://whatsapp.com{code}`;
+                                        await safeSendMessage(res.jid, {
+                                            text: `📩 *Group Invitation*\nYou were invited to join *${groupMetadata.subject}*:\n${inviteUrl}`
+                                        });
+                                        invited.push(res.jid);
+                                    } catch (invErr) {
+                                        console.error(`[Bot #${botNumber}] Failed to DM invite to ${res.jid}:`, invErr.message);
+                                    }
+                                }
+                            }
+
+                            const lines = [];
+                            const mentions = [...added, ...invited];
+                            if (added.length) {
+                                lines.push(`✅ *Added:* ${added.map((j) => `@${j.split('@')[0]}`).join(', ')}`);
+                            }
+                            if (invited.length) {
+                                lines.push(`📩 *Privacy Restricted — Sent Group Invite Link via DM:* ${invited.map((j) => `@${j.split('@')[0]}`).join(', ')}`);
+                            }
+                            if (lines.length === 0) {
+                                lines.push(`⚠️ Could not add user(s) — check if the number is registered on WhatsApp.`);
+                            }
+
+                            await safeSendMessage(remoteJid, { text: lines.join('\n'), mentions }, { quoted: msg });
+                        } else {
+                            await sock.groupParticipantsUpdate(remoteJid, targetJids, baileyAction);
+                            const labels = {
+                                kick: '👢 *Removed:*',
+                                promote: '⭐ *Promoted to Admin:*',
+                                demote: '⬇️ *Demoted from Admin:*'
+                            };
+                            const taggedList = targetJids.map((j) => `@${j.split('@')[0]}`).join(', ');
+                            await safeSendMessage(remoteJid, {
+                                text: `${labels[actionWord]} ${taggedList}`,
+                                mentions: targetJids
+                            }, { quoted: msg });
+                        }
                     } catch (err) {
                         await safeSendMessage(remoteJid, {
-                            text: `⚠️ Failed to ${actionWord} user (${err.message}).`
+                            text: `⚠️ Action failed: ${err.message}`
                         }, { quoted: msg });
                     }
                     continue;
                 }
 
-                // 2B-2. 🔥close & 🔥open (Lock or Unlock Group Chat)
+                // 🔥close & 🔥open (Lock or Unlock Group Chat)
                 if (lowerCmd === `${PREFIX}close` || lowerCmd === `${PREFIX}open`) {
                     if (!isGroup) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 *${PREFIX}close* and *${PREFIX}open* can only be used inside a WhatsApp group.`
+                            text: `⚠️ Group commands only work inside a WhatsApp group.`
                         }, { quoted: msg });
                         continue;
                     }
 
                     try {
                         const groupMetadata = await sock.groupMetadata(remoteJid);
-                        const botParticipant = groupMetadata.participants.find(
-                            (p) => normalizeNumber(p.id) === myNumber
-                        );
-                        const isBotAdmin = Boolean(botParticipant?.admin);
-
-                        if (!isBotAdmin) {
+                        if (!isSelfGroupAdmin(groupMetadata)) {
                             await safeSendMessage(remoteJid, {
                                 text: `⚠️ You must be a *Group Admin* to lock or unlock this group.`
                             }, { quoted: msg });
@@ -838,38 +824,34 @@ async function startBotInstance(botNumber, sessionId) {
 
                         const isClosing = lowerCmd === `${PREFIX}close`;
                         await sock.groupSettingUpdate(remoteJid, isClosing ? 'announcement' : 'not_announcement');
-
                         await safeSendMessage(remoteJid, {
                             text: isClosing
-                                ? `🔒 *Group Closed* — Only admins can send messages now.`
-                                : `🔓 *Group Opened* — All members can send messages now.`
+                                ? `🔒 *Group Locked* — Only admins can send messages.`
+                                : `🔓 *Group Unlocked* — Everyone can send messages.`
                         }, { quoted: msg });
-                        console.log(`[Bot #${botNumber}] 🔒 Group ${isClosing ? 'closed' : 'opened'} in ${groupMetadata.subject}`);
                     } catch (err) {
                         await safeSendMessage(remoteJid, {
-                            text: `⚠️ Failed to update group settings (${err.message}).`
+                            text: `⚠️ Failed to update group: ${err.message}`
                         }, { quoted: msg });
                     }
                     continue;
                 }
 
 
-
-
-// ==================== PART 13A OF 15 ====================
-                // 2C. 🔥wake (Ping Render server URL to prevent sleep)
+             // ==================== PART 13 OF 15 ====================
+                // 🔥wake (Ping Render server URL to prevent sleep)
                 if (lowerCmd === `${PREFIX}wake`) {
                     const targetUrl = process.env.RENDER_EXTERNAL_URL || process.env.APP_URL;
                     if (!targetUrl) {
                         await safeSendMessage(remoteJid, {
-                            text: `⚠️ *RENDER_EXTERNAL_URL* is not set in your Render environment variables. Add it so the bot can ping itself every 10 mins!`
+                            text: `⚠️ *RENDER_EXTERNAL_URL* is not configured in Render environment variables.`
                         }, { quoted: msg });
                         continue;
                     }
                     try {
                         const res = await fetch(targetUrl);
                         await safeSendMessage(remoteJid, {
-                            text: `🚀 *Render Server Awake!*\n🌐 *URL:* ${targetUrl}\n📡 *Status:* ${res.status} OK`
+                            text: `🚀 *Server Awake*\n• *URL:* ${targetUrl}\n• *Status:* ${res.status} OK`
                         }, { quoted: msg });
                     } catch (err) {
                         await safeSendMessage(remoteJid, {
@@ -879,7 +861,7 @@ async function startBotInstance(botNumber, sessionId) {
                     continue;
                 }
 
-                // 2D. 🔥clear (Immediately wipe RAM message cache & isolated bot temp_media files)
+                // 🔥clear (Wipe RAM message cache & temporary media files)
                 if (lowerCmd === `${PREFIX}clear`) {
                     const msgCount = messageStore.size;
                     messageStore.clear();
@@ -893,12 +875,12 @@ async function startBotInstance(botNumber, sessionId) {
                     }
 
                     await safeSendMessage(remoteJid, {
-                        text: `🧹 *Cache Cleared (Bot #${botNumber})!*\n• Freed *${msgCount}* stored messages\n• Deleted *${fileCount}* temporary media files`
+                        text: `🧹 *Cache Cleared*\n• *Messages Freed:* ${msgCount}\n• *Temp Files Deleted:* ${fileCount}`
                     }, { quoted: msg });
                     continue;
                 }
 
-                // 2E. 🔥save (Reply to any status photo or video to download it to your chat)
+                // 🔥save (Reply to any status photo or video to save it to your DM)
                 if (lowerCmd === `${PREFIX}save`) {
                     const unwrappedCmd = unwrapMessage(msg.message);
                     const contextInfo = unwrappedCmd?.extendedTextMessage?.contextInfo || unwrappedCmd?.contextInfo;
@@ -906,7 +888,7 @@ async function startBotInstance(botNumber, sessionId) {
 
                     if (!quotedMsg) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 Reply directly to a WhatsApp status photo or video with *${PREFIX}save*.`
+                            text: `💡 Reply directly to a status photo or video with *${PREFIX}save*.`
                         }, { quoted: msg });
                         continue;
                     }
@@ -916,7 +898,7 @@ async function startBotInstance(botNumber, sessionId) {
 
                     if (!mediaType) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 That replied status does not contain a downloadable photo or video.`
+                            text: `⚠️ That replied status has no downloadable photo or video.`
                         }, { quoted: msg });
                         continue;
                     }
@@ -929,61 +911,53 @@ async function startBotInstance(botNumber, sessionId) {
                         );
                         const myJid = `${myNumber}@s.whatsapp.net`;
                         const caption = inner[`${mediaType}Message`]?.caption || '📥 *Saved Status*';
-
-                        await safeSendMessage(myJid, {
-                            [mediaType]: buffer,
-                            caption
-                        });
-                        console.log(`[Bot #${botNumber}] 📥 Saved status ${mediaType} to self`);
+                        await safeSendMessage(myJid, { [mediaType]: buffer, caption });
                     } catch (err) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 Could not download status media (${err.message}).`
+                            text: `⚠️ Could not download status media: ${err.message}`
                         }, { quoted: msg });
                     }
                     continue;
                 }
 
-                // 2F. 🔥ghost on / off (Hide online presence, typing/rec & block read receipts/blue ticks)
-                if (lowerCmd === `${PREFIX}ghost on` || lowerCmd === `${PREFIX}ghost off`) {
-                    settings.ghostModeEnabled = lowerCmd === `${PREFIX}ghost on`;
-                    if (settings.ghostModeEnabled) {
-                        await rawSendPresenceUpdate('unavailable').catch(() => {});
-                    }
+                // 🔥frustrate on / off (Reply with 10x 👽 to every incoming DM)
+                if (lowerCmd === `${PREFIX}frustrate on` || lowerCmd === `${PREFIX}frustrate off`) {
+                    settings.frustrateEnabled = lowerCmd === `${PREFIX}frustrate on`;
                     await safeSendMessage(remoteJid, {
-                        text: settings.ghostModeEnabled
-                            ? `👻 *Ghost Mode is now ON (Bot #${botNumber})* — Online status, typing/recording & blue ticks blocked.`
-                            : `👁️ *Ghost Mode is now OFF (Bot #${botNumber})* — Normal presence & read receipts restored.`
+                        text: settings.frustrateEnabled
+                            ? `👽 *Frustrate Mode ON* — Every incoming DM will be replied with ${FRUSTRATE_REPLY}.`
+                            : `⚪ *Frustrate Mode OFF* — Normal DM behavior restored.`
                     }, { quoted: msg });
                     continue;
                 }
 
-
-            // ==================== PART 13B OF 15 ====================
-                // 2G. 🔥rec on / off (Toggle 10-second "recording audio..." presence on incoming DMs)
+                // 🔥rec on / off (10-second "recording audio..." presence on DMs)
                 if (lowerCmd === `${PREFIX}rec on` || lowerCmd === `${PREFIX}rec off`) {
                     settings.recordingIndicatorEnabled = lowerCmd === `${PREFIX}rec on`;
                     if (settings.recordingIndicatorEnabled) settings.typingIndicatorEnabled = false;
                     await safeSendMessage(remoteJid, {
                         text: settings.recordingIndicatorEnabled
-                            ? `🎙️ *10s Recording Indicator is now ON (Bot #${botNumber})* for incoming DMs.`
-                            : `⏸️ *10s Recording Indicator is now OFF (Bot #${botNumber})*.`
+                            ? `🎙️ *10s Recording Indicator ON*`
+                            : `⚪ *10s Recording Indicator OFF*`
                     }, { quoted: msg });
                     continue;
                 }
 
-                // 2H. 🔥typing on / off (Toggle 10-second "typing..." presence on incoming DMs)
+                // 🔥typing on / off (10-second "typing..." presence on DMs)
                 if (lowerCmd === `${PREFIX}typing on` || lowerCmd === `${PREFIX}typing off`) {
                     settings.typingIndicatorEnabled = lowerCmd === `${PREFIX}typing on`;
                     if (settings.typingIndicatorEnabled) settings.recordingIndicatorEnabled = false;
                     await safeSendMessage(remoteJid, {
                         text: settings.typingIndicatorEnabled
-                            ? `⌨️ *10s Typing Indicator is now ON (Bot #${botNumber})* for incoming DMs.`
-                            : `⏸️ *10s Typing Indicator is now OFF (Bot #${botNumber})*.`
+                            ? `⌨️ *10s Typing Indicator ON*`
+                            : `⚪ *10s Typing Indicator OFF*`
                     }, { quoted: msg });
                     continue;
                 }
 
-                // 2I. 🔥pp / 🔥getpp (Download HD Profile Picture)
+
+// ==================== PART 14A OF 15 ====================
+                // 🔥pp / 🔥getpp (Download HD Profile Picture)
                 if (lowerCmd === `${PREFIX}pp` || lowerCmd === `${PREFIX}getpp` || lowerCmd.startsWith(`${PREFIX}pp `) || lowerCmd.startsWith(`${PREFIX}getpp `)) {
                     const unwrappedCmd = unwrapMessage(msg.message);
                     const contextInfo = unwrappedCmd?.extendedTextMessage?.contextInfo || unwrappedCmd?.contextInfo;
@@ -992,9 +966,7 @@ async function startBotInstance(botNumber, sessionId) {
                     let targetJid = null;
                     if (argText) {
                         const digits = argText.replace(/\D/g, '');
-                        if (digits.length >= 7) {
-                            targetJid = `${digits}@s.whatsapp.net`;
-                        }
+                        if (digits.length >= 7) targetJid = `${digits}@s.whatsapp.net`;
                     } else if (contextInfo?.participant) {
                         targetJid = contextInfo.participant;
                     } else if (isDM) {
@@ -1003,7 +975,7 @@ async function startBotInstance(botNumber, sessionId) {
 
                     if (!targetJid) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 Use *${PREFIX}pp* inside a DM, reply to someone's message, or type *${PREFIX}pp 2547XXXXXXXX*.`
+                            text: `💡 Use *${PREFIX}pp* in a DM, reply to a message, or type *${PREFIX}pp 2547XXXXXXXX*.`
                         }, { quoted: msg });
                         continue;
                     }
@@ -1012,23 +984,22 @@ async function startBotInstance(botNumber, sessionId) {
                         const ppUrl = await sock.profilePictureUrl(targetJid, 'image');
                         await safeSendMessage(remoteJid, {
                             image: { url: ppUrl },
-                            caption: `🖼️ *Profile Picture* (@${targetJid.split('@')[0]})`,
+                            caption: `🖼️ *Profile Picture* — @${targetJid.split('@')[0]}`,
                             mentions: [targetJid]
                         }, { quoted: msg });
-                        console.log(`[Bot #${botNumber}] 🖼️ Downloaded profile picture for ${targetJid}`);
-                    } catch (err) {
+                    } catch {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 Could not fetch profile picture (the user may have hidden their DP or has no profile photo).`
+                            text: `⚠️ Could not fetch profile photo (hidden by privacy or not set).`
                         }, { quoted: msg });
                     }
                     continue;
                 }
 
-                // 2J. 🔥tagall & 🔥hidetag (Group Mention Commands — works even if not admin)
+                // 🔥tagall & 🔥hidetag (Group Mentions)
                 if (lowerCmd === `${PREFIX}tagall` || lowerCmd.startsWith(`${PREFIX}tagall `) || lowerCmd === `${PREFIX}hidetag` || lowerCmd.startsWith(`${PREFIX}hidetag `)) {
                     if (!isGroup) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 *${PREFIX}tagall* and *${PREFIX}hidetag* can only be used inside a WhatsApp group.`
+                            text: `⚠️ *${PREFIX}tagall* and *${PREFIX}hidetag* only work inside a group.`
                         }, { quoted: msg });
                         continue;
                     }
@@ -1045,26 +1016,22 @@ async function startBotInstance(botNumber, sessionId) {
                                 mentions: participants
                             });
                         } else {
-                            const header = customMsg ? `📢 *${customMsg}*\n\n` : `📢 *Group Mention:*\n\n`;
+                            const header = customMsg ? `📢 *${customMsg}*\n\n` : `📢 *Group Mention*\n\n`;
                             const mentionList = participants.map((jid) => `• @${jid.split('@')[0]}`).join('\n');
                             await safeSendMessage(remoteJid, {
                                 text: `${header}${mentionList}`,
                                 mentions: participants
                             });
                         }
-                        console.log(`[Bot #${botNumber}] 📢 Tagged ${participants.length} members in ${groupMetadata.subject}`);
                     } catch (err) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 Could not fetch group members (${err.message}).`
+                            text: `⚠️ Failed to fetch group members: ${err.message}`
                         }, { quoted: msg });
                     }
                     continue;
                 }
 
-
-
-                // ==================== PART 14 OF 15 ====================
-                // 2K. 🔥hack (Harmless Animated Prank — sends each prank step as its own message)
+                // 🔥hack (Harmless Animated Prank)
                 if (lowerCmd === `${PREFIX}hack` || lowerCmd.startsWith(`${PREFIX}hack `)) {
                     const unwrappedCmd = unwrapMessage(msg.message);
                     const contextInfo = unwrappedCmd?.extendedTextMessage?.contextInfo || unwrappedCmd?.contextInfo;
@@ -1075,89 +1042,78 @@ async function startBotInstance(botNumber, sessionId) {
                     const mentions = targetJid ? [targetJid] : [];
 
                     const stages = [
-                        `💻 *Initializing prank terminal on ${targetLabel}...*\n[██░░░░░░░░] 20%`,
-                        `📡 *Scanning Bluetooth toothbrushes & Wi-Fi routers...*\n[█████░░░░░] 50%`,
-                        `📂 *Extracting 9,412 cringe selfies & secret memes...*\n[████████░░] 80%`,
-                        `✅ *All chats are exported for ${targetLabel}!*\n😂 Relax—just a prank, nothing was touched!`
+                        `💻 *Initializing terminal on ${targetLabel}...*\n[██░░░░░░░░] 20%`,
+                        `📡 *Scanning local network packets...*\n[█████░░░░░] 50%`,
+                        `📂 *Extracting 9,412 secret memes...*\n[████████░░] 80%`,
+                        `✅ *Export complete for ${targetLabel}!*\n😂 Relax — just a harmless prank.`
                     ];
 
                     try {
                         for (let i = 0; i < stages.length; i++) {
-                            await safeSendMessage(
-                                remoteJid,
-                                { text: stages[i], mentions },
-                                i === 0 ? { quoted: msg } : undefined
-                            );
-                            if (i < stages.length - 1) {
-                                await sleep(1500);
-                            }
+                            await safeSendMessage(remoteJid, { text: stages[i], mentions }, i === 0 ? { quoted: msg } : undefined);
+                            if (i < stages.length - 1) await sleep(1500);
                         }
-                    } catch (err) {
-                        console.error(`[Bot #${botNumber}] ⚠️ Hack prank error:`, err.message);
-                    }
+                    } catch {}
                     continue;
                 }
 
-                // 2L. 🔥status on / off
+
+                // ==================== PART 14B OF 15 ====================
+                // 🔥status on / off
                 if (lowerCmd === `${PREFIX}status on` || lowerCmd === `${PREFIX}status off`) {
                     settings.autoStatusEnabled = lowerCmd === `${PREFIX}status on`;
                     await safeSendMessage(remoteJid, {
                         text: settings.autoStatusEnabled
-                            ? `✅ *Auto-Status is now ON (Bot #${botNumber})* (viewing & reacting with ${settings.currentStatusEmoji}).`
-                            : `⏸️ *Auto-Status is now OFF (Bot #${botNumber})* (statuses will keep green rings).`
+                            ? `🟢 *Auto-Status ON* — Viewing & reacting with ${settings.currentStatusEmoji}.`
+                            : `⚪ *Auto-Status OFF* — Statuses will stay unviewed.`
                     }, { quoted: msg });
-                    console.log(`[Bot #${botNumber}] 🔄 Auto-Status set to ${settings.autoStatusEnabled ? 'ON' : 'OFF'}`);
                     continue;
                 }
 
-                // 2M. 🔥react on / off
+                // 🔥react on / off
                 if (lowerCmd === `${PREFIX}react on` || lowerCmd === `${PREFIX}react off`) {
                     settings.autoReactEnabled = lowerCmd === `${PREFIX}react on`;
                     await safeSendMessage(remoteJid, {
                         text: settings.autoReactEnabled
-                            ? `✅ *DM Auto-React is now ON (Bot #${botNumber})* (reacting with ${settings.currentReactionEmoji}).`
-                            : `⏸️ *DM Auto-React is now OFF (Bot #${botNumber})*.`
+                            ? `🟢 *DM Auto-React ON* — Reacting with ${settings.currentReactionEmoji}.`
+                            : `⚪ *DM Auto-React OFF*`
                     }, { quoted: msg });
-                    console.log(`[Bot #${botNumber}] 🔄 DM Auto-React set to ${settings.autoReactEnabled ? 'ON' : 'OFF'}`);
                     continue;
                 }
 
-                // 2N. 🔥antidelete on / off
+                // 🔥antidelete on / off
                 if (lowerCmd === `${PREFIX}antidelete on` || lowerCmd === `${PREFIX}antidelete off`) {
                     settings.autoDeleteEnabled = lowerCmd === `${PREFIX}antidelete on`;
                     await safeSendMessage(remoteJid, {
                         text: settings.autoDeleteEnabled
-                            ? `✅ *Auto-AntiDelete is now ON (Bot #${botNumber})* (recovering deleted messages & media).`
-                            : `⏸️ *Auto-AntiDelete is now OFF (Bot #${botNumber})*.`
+                            ? `🟢 *Auto-AntiDelete ON*`
+                            : `⚪ *Auto-AntiDelete OFF*`
                     }, { quoted: msg });
-                    console.log(`[Bot #${botNumber}] 🔄 Auto-AntiDelete set to ${settings.autoDeleteEnabled ? 'ON' : 'OFF'}`);
                     continue;
                 }
 
-                // 2O. 🔥statusemoji <emoji>
+                // 🔥statusemoji <emoji>
                 if (lowerCmd.startsWith(`${PREFIX}statusemoji`)) {
                     const statusEmojiCandidate = rawCmd.slice(`${PREFIX}statusemoji`.length).trim();
                     if (statusEmojiCandidate && emojiRegex.test(statusEmojiCandidate)) {
                         settings.currentStatusEmoji = statusEmojiCandidate;
                         await safeSendMessage(remoteJid, {
-                            text: `✅ Status reaction emoji updated to ${settings.currentStatusEmoji} *(Bot #${botNumber})*`
+                            text: `🎨 *Status Emoji Updated:* ${settings.currentStatusEmoji}`
                         }, { quoted: msg });
-                        console.log(`[Bot #${botNumber}] 🎨 Status emoji changed to ${settings.currentStatusEmoji}`);
                     } else {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 Send a valid emoji like: *${PREFIX}statusemoji ❤️*`
+                            text: `💡 Send a valid emoji, e.g. *${PREFIX}statusemoji ❤️*`
                         }, { quoted: msg });
                     }
                     continue;
                 }
 
-                // 2P. 🔥antiedit
+                // 🔥antiedit
                 if (lowerCmd === `${PREFIX}antiedit`) {
                     const quotedId = getQuotedMessageId(msg.message);
-
                     if (!quotedId) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 Reply directly to an edited message with *${PREFIX}antiedit* to see the original text.`
+                            text: `💡 Reply directly to an edited message with *${PREFIX}antiedit*.`
                         }, { quoted: msg });
                         continue;
                     }
@@ -1165,7 +1121,7 @@ async function startBotInstance(botNumber, sessionId) {
                     const saved = messageStore.get(quotedId);
                     if (!saved) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 Original message not found (sent before bot came online or cleared after 30 mins).`
+                            text: `⚠️ Original message not found (sent before startup or expired after 30 mins).`
                         }, { quoted: msg });
                         continue;
                     }
@@ -1183,26 +1139,22 @@ async function startBotInstance(botNumber, sessionId) {
 
                     if (!wasEdited) {
                         await safeSendMessage(remoteJid, {
-                            text: `🔥 That message was never edited.\n*Message:* ${saved.versions[0]}`
+                            text: `ℹ️ *Message was never edited:*\n${saved.versions[0]}`
                         }, { quoted: msg });
                         continue;
                     }
 
-                    const originalText = saved.versions[0];
-                    const replyLines = [`🕵️ *Original Message:*\n${originalText}`];
-
+                    const replyLines = [`🕵️ *Original Message*\n${saved.versions[0]}`];
                     if (saved.versions.length > 2) {
                         const middleEdits = saved.versions.slice(1, -1).map((v, i) => `• Edit ${i + 1}: ${v}`);
                         replyLines.push(`\n*Previous Edits:*\n${middleEdits.join('\n')}`);
                     }
 
-                    await safeSendMessage(remoteJid, {
-                        text: replyLines.join('\n')
-                    }, { quoted: msg });
+                    await safeSendMessage(remoteJid, { text: replyLines.join('\n') }, { quoted: msg });
                     continue;
                 }
 
-                // 2Q. 🔥emoji <emoji> OR 🔥<emoji> (change DM reaction emoji dynamically)
+                // 🔥emoji <emoji> OR 🔥<emoji>
                 const afterPrefix = rawCmd.slice(PREFIX.length).trim();
                 const emojiCandidate = afterPrefix.toLowerCase().startsWith('emoji')
                     ? afterPrefix.slice(5).trim()
@@ -1211,16 +1163,14 @@ async function startBotInstance(botNumber, sessionId) {
                 if (emojiCandidate && emojiRegex.test(emojiCandidate)) {
                     settings.currentReactionEmoji = emojiCandidate;
                     await safeSendMessage(remoteJid, {
-                        text: `✅ DM auto-reaction emoji updated to ${settings.currentReactionEmoji} *(Bot #${botNumber})*`
+                        text: `🎨 *DM Reaction Emoji Updated:* ${settings.currentReactionEmoji}`
                     }, { quoted: msg });
-                    console.log(`[Bot #${botNumber}] 🎨 Reaction emoji changed to ${settings.currentReactionEmoji}`);
                     continue;
                 }
             }
 
 
-
-           // ==================== PART 15 OF 15 ====================
+        // ==================== PART 15 OF 15 ====================
             // Ignore your own normal messages and reactions
             if (isOwnMessage) continue;
             if (msg.message.reactionMessage || protocolMsg) continue;
@@ -1240,15 +1190,24 @@ async function startBotInstance(botNumber, sessionId) {
                 }
             }
 
-            // Only run presence indicators & auto-reactions on Direct Messages (DMs)
+            // Only run DM-specific features below
             if (!isDM) continue;
 
-            // 4. Skip offline backlog before presence/reacting
+            // 4. Skip offline backlog before replying/reacting
             const msgTimestamp = Number(msg.messageTimestamp) * 1000;
             if (!msgTimestamp || msgTimestamp < onlineSince) continue;
 
-            // 4B. Show "recording audio..." or "typing..." for 10s (strictly paused while Ghost Mode is ON)
-            if (!settings.ghostModeEnabled && (settings.recordingIndicatorEnabled || settings.typingIndicatorEnabled)) {
+            // 4A. Frustrate Mode: reply to every incoming DM with 10 alien emojis
+            if (settings.frustrateEnabled && !isOtherActiveBot) {
+                try {
+                    await safeSendMessage(remoteJid, { text: FRUSTRATE_REPLY }, { quoted: msg });
+                } catch (err) {
+                    console.error(`[Bot #${botNumber}] Failed to send frustrate reply:`, err.message);
+                }
+            }
+
+            // 4B. Show "recording audio..." or "typing..." for 10 seconds when someone texts you
+            if (settings.recordingIndicatorEnabled || settings.typingIndicatorEnabled) {
                 const presenceType = settings.recordingIndicatorEnabled ? 'recording' : 'composing';
                 (async () => {
                     try {
@@ -1273,9 +1232,6 @@ async function startBotInstance(botNumber, sessionId) {
                             key: msg.key
                         }
                     });
-                    if (settings.ghostModeEnabled) {
-                        await rawSendPresenceUpdate('unavailable').catch(() => {});
-                    }
                     console.log(`[Bot #${botNumber}] Reacted with ${settings.currentReactionEmoji} to ${remoteJid} after ${(delay / 1000).toFixed(1)}s`);
                 } catch (error) {
                     console.error(`[Bot #${botNumber}] Failed to send reaction:`, error.message);
@@ -1353,5 +1309,5 @@ if (PUBLIC_URL) {
 }
 
 startAllBots();
- 
+    
                 
